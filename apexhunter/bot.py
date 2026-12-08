@@ -103,6 +103,10 @@ class ApexHunterBot:
 
         saved_state = self.persistence.load_state()
         self.risk_guardian.load_from_dict(saved_state.get("daily_risk_state"))
+        if self.account_cfg.get("high_water_mark") is not None:
+            self.risk_guardian.high_water_mark = max(
+                self.risk_guardian.high_water_mark, float(self.account_cfg["high_water_mark"])
+            )
 
     def _compute_daily_metrics(self, acct: Dict[str, float]) -> Tuple[float, float, float, float]:
         anchor = float(self.risk_guardian.day_start_anchor or self.cfg.risk.baseline_capital)
@@ -166,6 +170,11 @@ class ApexHunterBot:
                 if reg_quick.state != self._last_notified_regime_state:
                     self._last_notified_regime_state = reg_quick.state
                     self.notifier.notify_regime_change(reg_quick.state, reg_quick.risk_multiplier, reg_quick.reason)
+            elif self._current_regime_label.startswith(("PAUSED", "DEFENSIVE")):
+                self._current_regime_label = "NORMAL 1.00x"
+                if self._last_notified_regime_state in ("PAUSED", "DEFENSIVE"):
+                    self._last_notified_regime_state = "NORMAL"
+                    self.notifier.notify_regime_change("NORMAL", 1.0, "Regime recovered to normal exposure")
 
         is_weekend = (now_utc.weekday() in (5, 6)) or (now_utc.weekday() == 4 and now_utc.hour >= 21)
         if self._weekend_paused_notified is None:
@@ -606,8 +615,14 @@ class ApexHunterBot:
             self.news_guardian.refresh_calendar(force=False)
 
         acct = self.bridge.get_account_summary()
+        if acct["balance"] > self.risk_guardian.high_water_mark:
+            self.risk_guardian.high_water_mark = acct["balance"]
         if self.risk_guardian.reset_daily_if_new_day(now_utc, acct["balance"], acct["equity"]):
             self._last_cb_alert_state = None
+            self._current_regime_label = "NORMAL 1.00x"
+            if self._last_notified_regime_state in ("PAUSED", "DEFENSIVE"):
+                self._last_notified_regime_state = "NORMAL"
+                self.notifier.notify_regime_change("NORMAL", 1.0, "New MT5 server day — exposure reset to 1.00x")
             self.save_daily_risk_state()
 
         self._update_surveillance_alerts(now_utc, acct)

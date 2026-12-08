@@ -154,6 +154,34 @@ class TestRegimeGuardian(unittest.TestCase):
             self.assertEqual(assess.state, "PAUSED")
             self.assertEqual(assess.risk_multiplier, 0.0)
 
+    def test_bot_midday_hwm_and_daily_rollover_resets_paused_regime_label(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = ApexHunterBot(
+                config=ApexHunterConfig(),
+                paper_mode=True,
+                state_file=os.path.join(tmpdir, "state.json"),
+                log_dir=tmpdir,
+                account_cfg={"high_water_mark": 5300.0},
+            )
+            self.assertEqual(bot.risk_guardian.high_water_mark, 5300.0)
+            bot.notifier = MagicMock()
+            bot.risk_guardian.reset_daily_if_new_day(datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc), 5300.0, 5300.0)
+            bot.risk_guardian.account_consec_daily_losses = 3
+            bot._update_surveillance_alerts(
+                datetime(2026, 12, 7, 19, 0, tzinfo=timezone.utc),
+                {"balance": 5150.0, "equity": 5150.0},
+            )
+            self.assertIn("PAUSED", bot._current_regime_label)
+
+            # Next server day rollover (00:00 GMT+2 = 22:00 UTC) must clear PAUSED badge back to NORMAL
+            bot.bridge.get_account_summary = MagicMock(return_value={"balance": 5150.0, "equity": 5150.0})
+            bot.risk_guardian.reset_daily_if_new_day(datetime(2026, 12, 7, 22, 5, tzinfo=timezone.utc), 5150.0, 5150.0)
+            bot._update_surveillance_alerts(
+                datetime(2026, 12, 7, 22, 5, tzinfo=timezone.utc),
+                {"balance": 5150.0, "equity": 5150.0},
+            )
+            self.assertEqual(bot._current_regime_label, "NORMAL 1.00x")
+
 
 if __name__ == "__main__":
     unittest.main()
