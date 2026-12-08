@@ -11,9 +11,20 @@ from rich.text import Text
 
 from apexhunter.core.account_config import AccountConfigManager
 from apexhunter.core.news_guardian import NewsGuardian
+from apexhunter.core.notifier import NotificationManager
 from apexhunter.core.risk_guardian import RiskGuardian
 
 SPINNER_FRAMES = ("|", "/", "-", "\\")
+
+
+def _alert_badge(cfg: Dict[str, Any]) -> Tuple[str, str]:
+    ncfg = cfg.get("notifications") or {}
+    plat = str(ncfg.get("active_platform", "none")).strip().lower()
+    if plat == "telegram":
+        return "Telegram", "[bold bright_green]Telegram[/]"
+    if plat == "discord":
+        return "Discord", "[bold magenta]Discord[/]"
+    return "Off", "[bright_black]Off[/]"
 
 
 def render_control_menu(
@@ -109,12 +120,14 @@ def render_control_menu(
     con.print(ms_tbl)
 
     # 4. Engines & Shields Strip
+    alert_label, alert_rich = _alert_badge(cfg)
     eng_tbl = Table(box=box.ROUNDED, border_style=border_col, show_header=True, header_style="bold bright_cyan", expand=True, width=w)
     eng_tbl.add_column("DC Pure V2 (M5)", justify="center")
     eng_tbl.add_column("LK Forex (M5/M15)", justify="center")
     eng_tbl.add_column("News Shield", justify="center")
     eng_tbl.add_column("Dynamic Spread", justify="center")
-    eng_tbl.add_row("XAU, NAS, US30", "6 Major FX Pairs", "15m/15m Embargo", "Median+ATR+SL")
+    eng_tbl.add_column("Alerts", justify="center")
+    eng_tbl.add_row("XAU, NAS, US30", "6 Major FX Pairs", "15m/15m Embargo", "Median+ATR+SL", alert_rich)
     con.print(eng_tbl)
 
     # 5. Action Palette
@@ -130,10 +143,11 @@ def render_control_menu(
     act_tbl.add_section()
     act_tbl.add_row("[bold yellow][3][/]", "[bold yellow]Manage Lifecycle & Risk[/] — Phase (P1/P2/Funded) & Risk % per trade")
     act_tbl.add_row("[bold yellow][4][/]", "[bold yellow]Edit Drawdown & Circuit Breakers[/] — Daily CB % & Max Floor CB %")
-    act_tbl.add_row("[bold cyan][5][/]", "[bold cyan]View Economic Calendar[/] — High-Impact Forex Factory News (UTC + IST)")
-    act_tbl.add_row("[bold cyan][6][/]", f"[bold cyan]Set Broker Offset[/] — Currently: {offset_label}")
+    act_tbl.add_row("[bold magenta][5][/]", f"[bold magenta]Configure Remote Notifications[/] — Telegram / Discord Alerts ({alert_label})")
+    act_tbl.add_row("[bold cyan][6][/]", "[bold cyan]View Economic Calendar[/] — High-Impact Forex Factory News (UTC + IST)")
+    act_tbl.add_row("[bold cyan][7][/]", f"[bold cyan]Set Broker Offset[/] — Currently: {offset_label}")
     act_tbl.add_section()
-    act_tbl.add_row("[bold bright_red][7][/]", "[bold bright_red]Exit Bot[/] — Shutdown MT5 connection & terminate session")
+    act_tbl.add_row("[bold bright_red][8][/]", "[bold bright_red]Exit Bot[/] — Shutdown MT5 connection & terminate session")
     con.print(act_tbl)
 
 
@@ -214,6 +228,60 @@ def _print_economic_calendar(con: Console) -> None:
     input("\nPress Enter to return to Control Center...")
 
 
+def _configure_remote_notifications(
+    acc_id: str,
+    cfg: Dict[str, Any],
+    acc_mgr: AccountConfigManager,
+    con: Console,
+) -> Dict[str, Any]:
+    """Interactive Telegram / Discord notification setup with live connection test."""
+    ncfg = acc_mgr.get_notification_config(acc_id)
+    con.print("\n[bold magenta]REMOTE NOTIFICATION ENGINE[/]")
+    con.print(f"Current Active Channel: [bold]{ncfg['active_platform'].upper()}[/]")
+    con.print("  [1] Telegram Bot Alerts")
+    con.print("  [2] Discord Webhook Alerts")
+    con.print("  [3] Disable Notifications (Off)")
+    con.print("  [4] Test Current Channel")
+    con.print("  [0] Return to Control Center")
+
+    sub = input("\nChoose notification option [0-4]: ").strip()
+    if sub == "1":
+        cur_tok = ncfg.get("telegram_bot_token", "")
+        cur_cid = ncfg.get("telegram_chat_id", "")
+        tok = input(f"Telegram Bot Token [{'set' if cur_tok else 'empty'}, Enter to keep]: ").strip() or cur_tok
+        cid = input(f"Telegram Chat ID [{cur_cid or 'empty'}]: ").strip() or cur_cid
+        if not tok or not cid:
+            con.print("[red]Both Bot Token and Chat ID are required.[/]")
+            return cfg
+        if input("Send test alert now? [Y/n]: ").strip().lower() != "n":
+            ok, msg = NotificationManager.test_connection("telegram", tok, cid)
+            con.print(f"[bright_green]{msg}[/]" if ok else f"[red]{msg}[/]")
+        cfg = acc_mgr.update_notification_settings(acc_id, platform="telegram", tg_token=tok, tg_chat_id=cid)
+    elif sub == "2":
+        cur_url = ncfg.get("discord_webhook_url", "")
+        url = input(f"Discord Webhook URL [{'set' if cur_url else 'empty'}, Enter to keep]: ").strip() or cur_url
+        if not url:
+            con.print("[red]Discord Webhook URL is required.[/]")
+            return cfg
+        if input("Send test alert now? [Y/n]: ").strip().lower() != "n":
+            ok, msg = NotificationManager.test_connection("discord", url)
+            con.print(f"[bright_green]{msg}[/]" if ok else f"[red]{msg}[/]")
+        cfg = acc_mgr.update_notification_settings(acc_id, platform="discord", discord_url=url)
+    elif sub == "3":
+        cfg = acc_mgr.update_notification_settings(acc_id, platform="none")
+        con.print("[yellow]Remote notifications disabled.[/]")
+    elif sub == "4":
+        plat = ncfg.get("active_platform", "none")
+        if plat == "telegram":
+            ok, msg = NotificationManager.test_connection("telegram", ncfg.get("telegram_bot_token", ""), ncfg.get("telegram_chat_id", ""))
+        elif plat == "discord":
+            ok, msg = NotificationManager.test_connection("discord", ncfg.get("discord_webhook_url", ""))
+        else:
+            ok, msg = False, "No active notification platform configured."
+        con.print(f"[bright_green]{msg}[/]" if ok else f"[red]{msg}[/]")
+    return cfg
+
+
 def show_interactive_menu(
     acc_id: str,
     server: str,
@@ -233,13 +301,13 @@ def show_interactive_menu(
             acc_mgr.save()
 
         render_control_menu(acc_id, server, cfg, balance, equity, free_margin, console=con)
-        choice = input("\nSelect option [1-7] (Enter = [1] LIVE): ").strip()
+        choice = input("\nSelect option [1-8] (Enter = [1] LIVE): ").strip()
 
         if not choice or choice == "1":
             return "live", cfg
         if choice == "2":
             return "paper", cfg
-        if choice == "7":
+        if choice == "8":
             return "exit", cfg
         if choice == "3":
             ph = input("Phase ([1] P1, [2] P2, [3] Funded, Enter = skip): ").strip()
@@ -266,8 +334,10 @@ def show_interactive_menu(
             except ValueError:
                 con.print("[red]Invalid CB value.[/]")
         elif choice == "5":
-            _print_economic_calendar(con)
+            cfg = _configure_remote_notifications(acc_id, cfg, acc_mgr, con)
         elif choice == "6":
+            _print_economic_calendar(con)
+        elif choice == "7":
             off = input("Broker UTC Offset Hours (or 'auto' for GMT+2/3 DST): ").strip().lstrip("+")
             if off.lower() == "auto":
                 cfg["utc_offset"] = None

@@ -103,7 +103,12 @@ def main() -> None:
         ),
         broker_utc_offset_hours=int(utc_off) if utc_off is not None else None,
     )
-    bot = ApexHunterBot(config=cfg, paper_mode=(mode != "live"), auto_fetch_news=True)
+    bot = ApexHunterBot(
+        config=cfg,
+        paper_mode=(mode != "live"),
+        auto_fetch_news=True,
+        notif_config=acct_cfg.get("notifications"),
+    )
     bot.run_forever(account=int(acc_id) if mode == "live" else None)
 
 

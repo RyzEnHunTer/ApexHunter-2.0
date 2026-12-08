@@ -61,6 +61,12 @@ class AccountConfigManager:
                 "hard_floor_pct": 10.0,
                 "high_water_mark": round(float(balance), 2),
                 "utc_offset": None,
+                "notifications": {
+                    "active_platform": "none",
+                    "telegram_bot_token": "",
+                    "telegram_chat_id": "",
+                    "discord_webhook_url": "",
+                },
             }
             self.save()
         return self.accounts[acc_id]
@@ -95,5 +101,42 @@ class AccountConfigManager:
             acc["current_phase"] = 3
         if new_start_balance is not None:
             acc["phase_start_balance"] = round(float(new_start_balance), 2)
+        self.save()
+        return acc
+
+    def get_notification_config(self, acc_id: str) -> Dict[str, str]:
+        acc = self.accounts.get(str(acc_id), {})
+        defaults = {
+            "active_platform": "none",
+            "telegram_bot_token": "",
+            "telegram_chat_id": "",
+            "discord_webhook_url": "",
+        }
+        existing = acc.get("notifications")
+        if isinstance(existing, dict):
+            defaults.update({k: str(v) for k, v in existing.items()})
+        return defaults
+
+    def update_notification_settings(
+        self,
+        acc_id: str,
+        platform: str,
+        tg_token: Optional[str] = None,
+        tg_chat_id: Optional[str] = None,
+        discord_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        acc = self.accounts[str(acc_id)]
+        notif = self.get_notification_config(acc_id)
+        plat = platform.strip().lower()
+        if plat not in ("none", "telegram", "discord"):
+            raise ValueError(f"Unsupported notification platform: {platform}")
+        notif["active_platform"] = plat
+        if tg_token is not None:
+            notif["telegram_bot_token"] = tg_token.strip()
+        if tg_chat_id is not None:
+            notif["telegram_chat_id"] = tg_chat_id.strip()
+        if discord_url is not None:
+            notif["discord_webhook_url"] = discord_url.strip()
+        acc["notifications"] = notif
         self.save()
         return acc

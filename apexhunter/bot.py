@@ -24,6 +24,7 @@ from apexhunter.core.lk_forex import LKForexEngine, LKForexSignal
 from apexhunter.core.mt5_bridge import MT5Bridge
 from apexhunter.core.nightly_reconciler import NightlyReconciler
 from apexhunter.core.news_guardian import NewsGuardian
+from apexhunter.core.notifier import NotificationManager
 from apexhunter.core.persistence import BotPersistenceManager
 from apexhunter.core.risk_guardian import RiskGuardian
 from apexhunter.core.spread_guardian import DynamicSpreadGuardian
@@ -40,10 +41,12 @@ class ApexHunterBot:
         auto_fetch_news: bool = False,
         log_dir: Optional[str] = None,
         logger: Optional[logging.Logger] = None,
+        notif_config: Optional[Dict[str, Any]] = None,
     ):
         self.cfg = config or ApexHunterConfig()
         self.paper_mode = paper_mode
         self.logger = logger or logging.getLogger("ApexHunter2")
+        self.notifier = NotificationManager(notif_config)
 
         self.persistence = BotPersistenceManager(state_file_path=state_file, logger=self.logger)
         resolved_log_dir = log_dir or os.path.dirname(self.persistence.state_file_path)
@@ -198,6 +201,10 @@ class ApexHunterBot:
                         now_utc, "DC_V2", pos_data["symbol"], None, "BE_LOCKED", "TP1 1.2R hit -> SL moved to +0.4R",
                         sl_price=float(pos_data["be_lock_price"]),
                     )
+                    self.notifier.notify_trade_update(
+                        pos_data["symbol"], "DC_V2", "BE LOCKED (+0.4R)",
+                        f"Ticket #{ticket} SL moved to {float(pos_data['be_lock_price']):.2f}",
+                    )
             return
 
         if strat == "LK_FX":
@@ -216,6 +223,10 @@ class ApexHunterBot:
                         now_utc, "LK_FX", pos_data["symbol"], None, "TP1_PARTIAL", "TP1 2.5R partial + BE +0.5R",
                         sl_price=float(pos_data["be_lock_price"]),
                     )
+                    self.notifier.notify_trade_update(
+                        pos_data["symbol"], "LK_FX", "TP1 PARTIAL + BE (+0.5R)",
+                        f"Ticket #{ticket} partial {close_vol:.2f} lots | SL -> {float(pos_data['be_lock_price']):.5f}",
+                    )
             elif not pos_data.get("tp2_hit"):
                 tp2 = float(pos_data["tp2_price"])
                 if (check_price >= tp2) if direction == 1 else (check_price <= tp2):
@@ -226,6 +237,10 @@ class ApexHunterBot:
                     self.persistence.save_position(group_id, pos_data)
                     self.audit_logger.log_evaluation(
                         now_utc, "LK_FX", pos_data["symbol"], None, "TP2_PARTIAL", "TP2 4.5R partial closed",
+                    )
+                    self.notifier.notify_trade_update(
+                        pos_data["symbol"], "LK_FX", "TP2 PARTIAL",
+                        f"Ticket #{ticket} partial {close_vol:.2f} lots closed at 4.5R",
                     )
 
     def _close_and_record(self, gid: str, pos: Dict[str, Any], reason: str) -> None:
@@ -238,6 +253,10 @@ class ApexHunterBot:
             self.save_daily_risk_state()
         self.audit_logger.log_evaluation(
             datetime.now(timezone.utc), pos["strategy"], pos["symbol"], None, "FORCE_CLOSED", reason,
+        )
+        pnl_note = f" | PnL: ${closed_pnl:,.2f}" if closed_pnl is not None else ""
+        self.notifier.notify_trade_update(
+            pos["symbol"], pos["strategy"], "FORCE CLOSED", f"Ticket #{ticket} ({reason}){pnl_note}",
         )
         self.persistence.remove_position(gid)
 
@@ -347,6 +366,10 @@ class ApexHunterBot:
                 "entry_price": entry, "sl_price": sl, "tp1_price": tp1,
                 "be_lock_price": be_lock, "tp2_price": tp2, "be_applied": False,
             })
+            self.notifier.notify_trade_entry(
+                "DC_V2", sig.symbol, broker_sym, "BUY" if sig.direction == 1 else "SELL",
+                lots, entry, sl, tp2, risk_usd, self.cfg.risk.normal_risk_pct * 100.0, ticket,
+            )
 
     def _execute_fx_signal(
         self, now_utc: datetime, sig: LKForexSignal, broker_sym: str, acct: Dict[str, float], df: pd.DataFrame
@@ -386,6 +409,11 @@ class ApexHunterBot:
                 "tp3_price": sig.tp3_price, "be_lock_price": sig.be_lock_price,
                 "tp1_hit": False, "tp2_hit": False,
             })
+            self.notifier.notify_trade_entry(
+                "LK_FX", sig.symbol, broker_sym, "BUY" if sig.direction == 1 else "SELL",
+                lots, sig.entry_price, sig.sl_price, sig.tp3_price, risk_usd,
+                self.cfg.risk.normal_risk_pct * 100.0, ticket,
+            )
 
     def _run_nightly_audit_async(self, audit_date: date) -> None:
         def _worker() -> None:
@@ -400,6 +428,7 @@ class ApexHunterBot:
                     report["counts"]["phantom_bugs"],
                     report["counts"]["runtime_errors"],
                 )
+                self.notifier.notify_nightly_reconcile(report)
             except Exception as exc:
                 self.logger.error("[NIGHTLY_RECON] Failed for %s: %s", audit_date.isoformat(), exc)
 
@@ -526,13 +555,21 @@ class ApexHunterBot:
         con = Console()
         tick_idx = 0
         all_syms = list(self.cfg.dc.symbols) + list(self.cfg.fx.symbols)
+        acct_init = self.bridge.get_account_summary()
+        last_equity = acct_init["equity"]
+        self.notifier.notify_startup(
+            str(account or "PAPER"), "PAPER" if self.paper_mode else "LIVE",
+            acct_init["balance"], acct_init["equity"], self.cfg.risk.normal_risk_pct * 100.0, all_syms,
+        )
         with Live(console=con, refresh_per_second=4, transient=False) as live:
+            shutdown_reason = "Terminated"
             try:
                 while True:
                     now_utc = datetime.now(timezone.utc)
                     try:
                         self.step_once(now_utc=now_utc)
                         acct = self.bridge.get_account_summary()
+                        last_equity = acct["equity"]
                         xau_sym = self.asset_handler.resolved_symbols.get("XAUUSD")
                         nas_sym = self.asset_handler.resolved_symbols.get("NAS100")
                         xau_q = self.bridge.get_symbol_tick(xau_sym.broker_symbol) if (xau_sym and xau_sym.broker_symbol) else None
@@ -553,6 +590,9 @@ class ApexHunterBot:
                     tick_idx += 1
                     time.sleep(self.cfg.poll_interval_sec)
             except KeyboardInterrupt:
+                shutdown_reason = "User requested shutdown (Ctrl+C)"
                 self.logger.info("Shutdown requested by user.")
             finally:
+                self.notifier.notify_shutdown(shutdown_reason, last_equity)
+                self.notifier.close()
                 self.bridge.shutdown()
