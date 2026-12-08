@@ -15,7 +15,8 @@ Institutional multi-asset MetaTrader 5 trading system engineered for prop-firm c
 | **Dynamic Spread Guardian** | `apexhunter/core/spread_guardian.py` | Broker-agnostic `2.5×` live rolling median + `25%` 5M ATR + `30%` SL ratio |
 | **Symbol Resolver** | `apexhunter/core/asset_handler.py` | 4-stage semantic broker symbol resolver + MT5 Market Watch activation |
 | **Audit & Reconciler** | `apexhunter/core/audit_logger.py`, `nightly_reconciler.py` | Daily CSV/log stream + automatic `21:05 UTC` market-close bug detector |
-| **Control Center CLI** | `apexhunter/cli.py`, `run_apexhunter.py` | Rich interactive dashboard, prop-firm phase manager, economic calendar viewer |
+| **Remote Notifications** | `apexhunter/core/notifier.py` | Non-blocking Telegram & Discord alerts (Entries, BE/Partials, Closes, Daily Summary, CBs, Milestones, News Shield, Nightly Audit) |
+| **Control Center CLI** | `apexhunter/cli.py`, `run_apexhunter.py` | Rich interactive dashboard, prop-firm phase manager, Telegram/Discord setup `[5]`, economic calendar viewer |
 
 ---
 

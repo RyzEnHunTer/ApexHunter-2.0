@@ -42,11 +42,15 @@ class ApexHunterBot:
         log_dir: Optional[str] = None,
         logger: Optional[logging.Logger] = None,
         notif_config: Optional[Dict[str, Any]] = None,
+        account_id: Optional[str] = None,
+        account_cfg: Optional[Dict[str, Any]] = None,
     ):
         self.cfg = config or ApexHunterConfig()
         self.paper_mode = paper_mode
         self.logger = logger or logging.getLogger("ApexHunter2")
-        self.notifier = NotificationManager(notif_config)
+        self.account_id = str(account_id or "OFFLINE")
+        self.account_cfg: Dict[str, Any] = dict(account_cfg or {})
+        self.notifier = NotificationManager(notif_config or self.account_cfg.get("notifications"))
 
         self.persistence = BotPersistenceManager(state_file_path=state_file, logger=self.logger)
         resolved_log_dir = log_dir or os.path.dirname(self.persistence.state_file_path)
@@ -88,9 +92,93 @@ class ApexHunterBot:
         self._last_fx_entry_time: Dict[str, datetime] = {}
         self._logged_skip_buckets: Dict[str, Tuple[datetime, str]] = {}
         self._nightly_reconciled_date: Optional[date] = None
+        self._active_news_shield_summary: Optional[str] = None
+        self._last_cb_alert_state: Optional[str] = None
+        self._challenge_notified_phase: Optional[int] = None
+        self._weekend_paused_notified: Optional[bool] = None
 
         saved_state = self.persistence.load_state()
         self.risk_guardian.load_from_dict(saved_state.get("daily_risk_state"))
+
+    def _compute_daily_metrics(self, acct: Dict[str, float]) -> Tuple[float, float, float, float]:
+        anchor = float(self.risk_guardian.day_start_anchor or self.cfg.risk.baseline_capital)
+        eq = float(acct.get("equity", anchor))
+        day_pnl = eq - anchor
+        day_pnl_pct = (day_pnl / anchor * 100.0) if anchor > 0 else 0.0
+        cur_loss = max(0.0, -day_pnl)
+        daily_dd_pct = (cur_loss / anchor * 100.0) if anchor > 0 else 0.0
+        max_loss = self.cfg.risk.baseline_capital * self.cfg.risk.daily_cb_pct
+        cushion = max(0.0, max_loss - cur_loss)
+        return day_pnl, day_pnl_pct, daily_dd_pct, cushion
+
+    def _update_surveillance_alerts(self, now_utc: datetime, acct: Dict[str, float]) -> None:
+        cb_ok, _ = self.risk_guardian.is_trading_allowed(acct["balance"], acct["equity"])
+        day_pnl, _, daily_dd_pct, _ = self._compute_daily_metrics(acct)
+        if not cb_ok:
+            if self.risk_guardian.hard_floor_breached and self._last_cb_alert_state != "hard":
+                self._last_cb_alert_state = "hard"
+                loss_amt = max(0.0, self.cfg.risk.baseline_capital - acct["equity"])
+                self.notifier.notify_circuit_breaker(
+                    "max_total", acct["equity"], self.cfg.risk.hard_floor_pct * 100.0, loss_amt,
+                    hard_limit_pct=self.cfg.risk.hard_floor_pct * 100.0,
+                )
+            elif self._last_cb_alert_state is None:
+                self._last_cb_alert_state = "daily"
+                self.notifier.notify_circuit_breaker(
+                    "daily", acct["equity"], self.cfg.risk.daily_cb_pct * 100.0, abs(min(0.0, day_pnl)),
+                    hard_limit_pct=5.0,
+                )
+        elif self.risk_guardian.calculate_fitted_risk_usd(acct["balance"], acct["equity"]) > 0:
+            floor_drop = max(0.0, self.cfg.risk.baseline_capital - acct["equity"])
+            if floor_drop >= (self.cfg.risk.baseline_capital * self.cfg.risk.max_floor_cb_pct) and self._last_cb_alert_state != "recovery":
+                self._last_cb_alert_state = "recovery"
+                self.notifier.notify_circuit_breaker(
+                    "recovery", acct["equity"], self.cfg.risk.max_floor_cb_pct * 100.0, floor_drop,
+                    hard_limit_pct=self.cfg.risk.hard_floor_pct * 100.0,
+                )
+
+        if self.cfg.news.enabled:
+            all_syms = list(self.cfg.dc.symbols) + list(self.cfg.fx.symbols)
+            summary = self.news_guardian.get_active_shield_summary(all_syms, now_utc)
+            if summary and summary != self._active_news_shield_summary:
+                self._active_news_shield_summary = summary
+                self.notifier.notify_news_shield_activated(summary)
+            elif not summary and self._active_news_shield_summary is not None:
+                prev = self._active_news_shield_summary
+                self._active_news_shield_summary = None
+                self.notifier.notify_news_shield_lifted(prev)
+
+        is_weekend = (now_utc.weekday() in (5, 6)) or (now_utc.weekday() == 4 and now_utc.hour >= 21)
+        if self._weekend_paused_notified is None:
+            self._weekend_paused_notified = is_weekend
+        elif is_weekend and not self._weekend_paused_notified:
+            self._weekend_paused_notified = True
+            self.notifier.notify_trading_paused(
+                "WEEKEND MARKET CLOSED", "Weekly FX/Index market close reached.", "Sunday 22:05 UTC",
+            )
+        elif not is_weekend and self._weekend_paused_notified:
+            self._weekend_paused_notified = False
+            self.notifier.notify_trading_resumed("MARKET OPEN", "Weekly FX/Index surveillance resumed.")
+
+        if self.account_cfg.get("account_lifecycle", "").lower() == "challenge":
+            phase = int(self.account_cfg.get("current_phase", 1))
+            tgt_pct = float(self.account_cfg.get("phase_1_target_pct", 8.0) if phase == 1 else self.account_cfg.get("phase_2_target_pct", 5.0))
+            s_bal = float(self.account_cfg.get("phase_start_balance", self.cfg.risk.baseline_capital))
+            target_val = s_bal * (1.0 + tgt_pct / 100.0)
+            if acct["balance"] >= target_val and self._challenge_notified_phase != phase:
+                self._challenge_notified_phase = phase
+                p_dollar = acct["balance"] - s_bal
+                p_pct = (p_dollar / s_bal * 100.0) if s_bal > 0 else 0.0
+                self.notifier.notify_challenge_passed(
+                    account_id=self.account_id,
+                    phase=phase,
+                    target_pct=tgt_pct,
+                    current_balance=acct["balance"],
+                    profit_dollar=p_dollar,
+                    profit_pct=p_pct,
+                    is_final=(phase >= 2),
+                    server=str(self.account_cfg.get("server", "MT5")),
+                )
 
     def _log_skip_once(
         self, now_utc: datetime, engine: str, sym: str, decision: str, reason: str, spread: Optional[float] = None
@@ -255,9 +343,18 @@ class ApexHunterBot:
             datetime.now(timezone.utc), pos["strategy"], pos["symbol"], None, "FORCE_CLOSED", reason,
         )
         pnl_note = f" | PnL: ${closed_pnl:,.2f}" if closed_pnl is not None else ""
-        self.notifier.notify_trade_update(
-            pos["symbol"], pos["strategy"], "FORCE CLOSED", f"Ticket #{ticket} ({reason}){pnl_note}",
-        )
+        if closed_pnl is not None:
+            acct = self.bridge.get_account_summary()
+            day_pnl, day_pnl_pct, daily_dd_pct, cushion = self._compute_daily_metrics(acct)
+            self.notifier.notify_trade_closed(
+                pos["strategy"], pos["symbol"], ticket, reason, closed_pnl,
+                day_pnl=day_pnl, day_pnl_pct=day_pnl_pct, daily_dd_pct=daily_dd_pct,
+                remaining_cushion=cushion, daily_cb_pct=self.cfg.risk.daily_cb_pct * 100.0,
+            )
+        else:
+            self.notifier.notify_trade_update(
+                pos["symbol"], pos["strategy"], "FORCE CLOSED", f"Ticket #{ticket} ({reason}){pnl_note}",
+            )
         self.persistence.remove_position(gid)
 
     def _manage_active_positions(self, now_utc: datetime, acct: Optional[Dict[str, float]] = None) -> None:
@@ -281,6 +378,13 @@ class ApexHunterBot:
                 if closed_pnl is not None:
                     self.risk_guardian.record_trade_result(pos["symbol"], is_loss=(closed_pnl < 0))
                     self.save_daily_risk_state()
+                    day_pnl, day_pnl_pct, daily_dd_pct, cushion = self._compute_daily_metrics(acct)
+                    exit_lbl = "TAKE PROFIT / TARGET HIT" if closed_pnl > 0 else ("BREAKEVEN" if abs(closed_pnl) < 1.0 else "STOP LOSS HIT")
+                    self.notifier.notify_trade_closed(
+                        pos["strategy"], pos["symbol"], ticket, exit_lbl, closed_pnl,
+                        day_pnl=day_pnl, day_pnl_pct=day_pnl_pct, daily_dd_pct=daily_dd_pct,
+                        remaining_cushion=cushion, daily_cb_pct=self.cfg.risk.daily_cb_pct * 100.0,
+                    )
                 self.persistence.remove_position(gid)
                 continue
 
@@ -368,7 +472,7 @@ class ApexHunterBot:
             })
             self.notifier.notify_trade_entry(
                 "DC_V2", sig.symbol, broker_sym, "BUY" if sig.direction == 1 else "SELL",
-                lots, entry, sl, tp2, risk_usd, self.cfg.risk.normal_risk_pct * 100.0, ticket,
+                lots, entry, sl, tp2, risk_usd, self.cfg.risk.normal_risk_pct * 100.0, ticket, spread=spread,
             )
 
     def _execute_fx_signal(
@@ -412,7 +516,7 @@ class ApexHunterBot:
             self.notifier.notify_trade_entry(
                 "LK_FX", sig.symbol, broker_sym, "BUY" if sig.direction == 1 else "SELL",
                 lots, sig.entry_price, sig.sl_price, sig.tp3_price, risk_usd,
-                self.cfg.risk.normal_risk_pct * 100.0, ticket,
+                self.cfg.risk.normal_risk_pct * 100.0, ticket, spread=spread,
             )
 
     def _run_nightly_audit_async(self, audit_date: date) -> None:
@@ -429,6 +533,19 @@ class ApexHunterBot:
                     report["counts"]["runtime_errors"],
                 )
                 self.notifier.notify_nightly_reconcile(report)
+                acct = self.bridge.get_account_summary()
+                day_pnl, day_pnl_pct, daily_dd_pct, cushion = self._compute_daily_metrics(acct)
+                self.notifier.notify_daily_summary(
+                    date_str=audit_date.isoformat(),
+                    starting_equity=self.risk_guardian.day_start_anchor,
+                    closing_equity=acct["equity"],
+                    balance=acct["balance"],
+                    daily_pnl=day_pnl,
+                    daily_pnl_pct=day_pnl_pct,
+                    daily_dd_pct=daily_dd_pct,
+                    cushion_remaining=cushion,
+                    reconcile_status=str(report.get("status", "DONE")),
+                )
             except Exception as exc:
                 self.logger.error("[NIGHTLY_RECON] Failed for %s: %s", audit_date.isoformat(), exc)
 
@@ -442,8 +559,10 @@ class ApexHunterBot:
 
         acct = self.bridge.get_account_summary()
         if self.risk_guardian.reset_daily_if_new_day(now_utc, acct["balance"], acct["equity"]):
+            self._last_cb_alert_state = None
             self.save_daily_risk_state()
 
+        self._update_surveillance_alerts(now_utc, acct)
         self._manage_active_positions(now_utc, acct=acct)
 
         # Trigger automatic Nightly Reconciliation after market close (21:05 UTC Mon-Fri)
@@ -558,8 +677,16 @@ class ApexHunterBot:
         acct_init = self.bridge.get_account_summary()
         last_equity = acct_init["equity"]
         self.notifier.notify_startup(
-            str(account or "PAPER"), "PAPER" if self.paper_mode else "LIVE",
-            acct_init["balance"], acct_init["equity"], self.cfg.risk.normal_risk_pct * 100.0, all_syms,
+            str(account or self.account_id or "PAPER"),
+            "PAPER" if self.paper_mode else "LIVE",
+            acct_init["balance"],
+            acct_init["equity"],
+            self.cfg.risk.normal_risk_pct * 100.0,
+            all_syms,
+            server=str(self.account_cfg.get("server", "MT5")),
+            daily_cb_pct=self.cfg.risk.daily_cb_pct * 100.0,
+            max_floor_cb_pct=self.cfg.risk.max_floor_cb_pct * 100.0,
+            hard_floor_pct=self.cfg.risk.hard_floor_pct * 100.0,
         )
         with Live(console=con, refresh_per_second=4, transient=False) as live:
             shutdown_reason = "Terminated"

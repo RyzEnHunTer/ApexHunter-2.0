@@ -64,6 +64,85 @@ class TestNotifierAndMenu(unittest.TestCase):
         self.assertIn("Configure Remote Notifications", out)
         self.assertIn("Telegram", out)
 
+    def test_institutional_alert_methods_and_bot_surveillance_hooks(self):
+        sent_urls = []
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+
+        def fake_open(req, timeout=5, context=None):
+            sent_urls.append(req.full_url)
+            return mock_resp
+
+        with patch("urllib.request.urlopen", side_effect=fake_open):
+            nm = NotificationManager({
+                "active_platform": "telegram",
+                "telegram_bot_token": "999:XYZ",
+                "telegram_chat_id": "55555",
+            })
+            nm.notify_startup("10001", "LIVE", 5000.0, 5000.0, 1.0, ["XAUUSD", "EURUSD"], server="The5ers")
+            nm.notify_trade_entry("DC_V2", "XAUUSD", "XAUUSD.sc", "BUY", 0.1, 2650.0, 2640.0, 2675.0, 50.0, 1.0, 123, spread=0.2)
+            nm.notify_trade_closed("DC_V2", "XAUUSD", 123, "TAKE PROFIT", 125.0, day_pnl=125.0, day_pnl_pct=2.5, daily_dd_pct=0.0, remaining_cushion=200.0, daily_cb_pct=4.0)
+            nm.notify_circuit_breaker("daily", 4790.0, 4.0, 210.0, hard_limit_pct=5.0)
+            nm.notify_challenge_passed("10001", 1, 8.0, 5410.0, 410.0, 8.2, is_final=False, server="The5ers")
+            nm.notify_phase_transition("10001", "Phase 2", 5410.0, 5.0, 1.0, server="The5ers")
+            nm.notify_news_shield_activated("USD NFP (10m before)")
+            nm.notify_news_shield_lifted("USD NFP")
+            nm.notify_daily_summary("2026-10-15", 5000.0, 5125.0, 5125.0, 125.0, 2.5, 0.0, 200.0, "PASS")
+            nm.notify_nightly_reconcile({
+                "status": "PASS",
+                "date": "2026-10-15",
+                "counts": {"expected": 2, "live_entries": 2, "matched": 2, "explained_skips": 0, "missed_bugs": 0, "phantom_bugs": 0, "runtime_errors": 0},
+            })
+            nm.notify_trading_paused("WEEKEND", "Market Close", "Sunday 22:05 UTC")
+            nm.notify_trading_resumed("MARKET OPEN", "Resumed")
+            nm.notify_weekend_close(0, 0.0)
+            nm.notify_shutdown("User Stopped", 5125.0)
+            nm.close(timeout=3.0)
+
+        self.assertEqual(len(sent_urls), 14)
+
+    def test_bot_surveillance_triggers_cb_news_and_milestone_once(self):
+        from datetime import datetime, timedelta, timezone
+        from apexhunter.bot import ApexHunterBot
+        from apexhunter.core.news_guardian import EconomicEvent
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = ApexHunterBot(
+                paper_mode=True,
+                state_file=os.path.join(tmpdir, "state.json"),
+                log_dir=tmpdir,
+                account_id="10001",
+                account_cfg={
+                    "server": "Prop-Server",
+                    "account_lifecycle": "challenge",
+                    "current_phase": 1,
+                    "phase_start_balance": 5000.0,
+                    "phase_1_target_pct": 8.0,
+                },
+            )
+            bot.notifier = MagicMock()
+            now_utc = datetime(2026, 10, 15, 12, 20, tzinfo=timezone.utc)
+            bot.risk_guardian.reset_daily_if_new_day(now_utc, 5000.0, 5000.0)
+            bot.news_guardian.events = [
+                EconomicEvent(title="CPI m/m", country="USD", date_utc=now_utc + timedelta(minutes=10), impact="High")
+            ]
+
+            acct_pass = {"balance": 5450.0, "equity": 5450.0, "free_margin": 5450.0}
+            bot._update_surveillance_alerts(now_utc, acct_pass)
+            bot._update_surveillance_alerts(now_utc, acct_pass)
+            bot.notifier.notify_news_shield_activated.assert_called_once()
+            bot.notifier.notify_challenge_passed.assert_called_once()
+
+            bot._update_surveillance_alerts(now_utc + timedelta(minutes=30), acct_pass)
+            bot.notifier.notify_news_shield_lifted.assert_called_once()
+
+            acct_cb = {"balance": 4700.0, "equity": 4700.0, "free_margin": 4700.0}
+            bot._update_surveillance_alerts(now_utc + timedelta(minutes=31), acct_cb)
+            bot._update_surveillance_alerts(now_utc + timedelta(minutes=32), acct_cb)
+            bot.notifier.notify_circuit_breaker.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

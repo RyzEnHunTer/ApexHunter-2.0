@@ -311,17 +311,30 @@ def show_interactive_menu(
             return "exit", cfg
         if choice == "3":
             ph = input("Phase ([1] P1, [2] P2, [3] Funded, Enter = skip): ").strip()
+            phase_changed = False
             if ph in ("1", "2"):
                 sb = input(f"Phase Start Balance [Enter = ${balance:,.2f}]: ").strip().lstrip("$").replace(",", "")
                 cfg = acc_mgr.advance_phase(acc_id, ph, float(sb) if sb else balance)
+                phase_changed = True
             elif ph == "3":
                 cfg = acc_mgr.advance_phase(acc_id, "funded", balance)
+                phase_changed = True
             rk = input(f"Risk % per trade [current {cfg['normal_risk_pct']:.2f}%]: ").strip().rstrip("%")
             if rk:
                 try:
                     cfg = acc_mgr.update_risk_settings(acc_id, normal_risk_pct=float(rk))
                 except ValueError:
                     con.print("[red]Invalid risk value.[/]")
+            ncfg = acc_mgr.get_notification_config(acc_id)
+            if phase_changed and ncfg.get("active_platform") in ("telegram", "discord"):
+                nm = NotificationManager(ncfg)
+                p_name = "Funded" if cfg.get("account_lifecycle") == "funded" else f"Phase {cfg.get('current_phase', 1)}"
+                tgt_pct = 0.0 if p_name == "Funded" else float(cfg.get("phase_1_target_pct", 8.0) if cfg.get("current_phase") == 1 else cfg.get("phase_2_target_pct", 5.0))
+                nm.notify_phase_transition(
+                    acc_id, p_name, float(cfg.get("phase_start_balance", balance)),
+                    tgt_pct, float(cfg.get("normal_risk_pct", 1.0)), server=server,
+                )
+                nm.close()
         elif choice == "4":
             d_val = input(f"Daily CB % [current {cfg['daily_cb_pct']:.1f}%]: ").strip().rstrip("%")
             f_val = input(f"Floor CB % [current {cfg['max_floor_cb_pct']:.1f}%]: ").strip().rstrip("%")
