@@ -582,6 +582,32 @@ class NotificationManager:
         )
         self._enqueue(tg_text, "HIGH-IMPACT NEWS SHIELD LIFTED", color=0x00FF88)
 
+    def notify_regime_change(self, state: str, multiplier: float, reason: str) -> None:
+        now_str = format_dual_time(include_date=False)
+        color_map = {
+            "PAUSED": 0xFF1744,
+            "DEFENSIVE": 0xFFAA00,
+            "PRIME_EXPANSION": 0x00E676,
+            "NORMAL": 0x3399FF,
+        }
+        tg_text = (
+            f"<b>[REGIME GUARDIAN: {html.escape(state)} ({multiplier:.2f}x)]</b>\n\n"
+            f"• <b>Exposure Multiplier:</b> <b>{multiplier:.2f}x</b>\n"
+            f"• <b>Reason:</b> {html.escape(reason)}\n"
+            f"• <b>Time:</b> {now_str}"
+        )
+        self._enqueue(
+            tg_text,
+            f"REGIME GUARDIAN: {state} ({multiplier:.2f}x)",
+            color=color_map.get(state, 0x3399FF),
+            fields=[
+                {"name": "Regime State", "value": f"`{state}`", "inline": True},
+                {"name": "Exposure", "value": f"**{multiplier:.2f}x**", "inline": True},
+                {"name": "Reason", "value": reason, "inline": False},
+            ],
+            description="",
+        )
+
     def notify_daily_summary(
         self,
         date_str: str,

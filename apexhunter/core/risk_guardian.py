@@ -37,6 +37,8 @@ class RiskGuardian:
         self.daily_drawdown_floor: float = self.baseline_capital * (1.0 - self.daily_cb_pct)
         self.daily_halt_active: bool = False
         self.hard_floor_breached: bool = False
+        self.high_water_mark: float = self.baseline_capital
+        self.account_consec_daily_losses: int = 0
         self.symbol_consecutive_losses: Dict[str, int] = {}
         self.symbol_daily_halted: Dict[str, bool] = {}
 
@@ -66,6 +68,8 @@ class RiskGuardian:
             self.day_start_anchor = max(current_balance, eq)
             self.daily_drawdown_floor = self.day_start_anchor - (self.baseline_capital * self.daily_cb_pct)
             self.daily_halt_active = False
+            self.account_consec_daily_losses = 0
+            self.high_water_mark = max(self.high_water_mark, current_balance, eq)
             self.symbol_consecutive_losses.clear()
             self.symbol_daily_halted.clear()
             return True
@@ -73,11 +77,13 @@ class RiskGuardian:
 
     def record_trade_result(self, symbol: str, is_loss: bool) -> None:
         if is_loss:
+            self.account_consec_daily_losses += 1
             cnt = self.symbol_consecutive_losses.get(symbol, 0) + 1
             self.symbol_consecutive_losses[symbol] = cnt
             if cnt >= self.max_consecutive_daily_losses:
                 self.symbol_daily_halted[symbol] = True
         else:
+            self.account_consec_daily_losses = 0
             self.symbol_consecutive_losses[symbol] = 0
 
     def is_trading_allowed(self, current_balance: float, current_equity: float) -> Tuple[bool, str]:
@@ -110,7 +116,12 @@ class RiskGuardian:
             return False, f"Symbol {symbol} halted after {losses} consecutive losses"
         return True, "Allowed"
 
-    def calculate_fitted_risk_usd(self, current_balance: float, current_equity: float) -> float:
+    def calculate_fitted_risk_usd(
+        self,
+        current_balance: float,
+        current_equity: float,
+        regime_mult: float = 1.0,
+    ) -> float:
         allowed, _ = self.is_trading_allowed(current_balance, current_equity)
         if not allowed:
             return 0.0
@@ -126,7 +137,7 @@ class RiskGuardian:
 
         if floor_drop < floor_cb_limit:
             rem_to_cb = floor_cb_limit - floor_drop
-            normal_risk = current_balance * self.normal_risk_pct
+            normal_risk = current_balance * self.normal_risk_pct * max(0.0, float(regime_mult))
             if rem_to_cb >= 20.0:
                 target_risk = min(normal_risk, rem_to_cb)
             else:
@@ -168,6 +179,8 @@ class RiskGuardian:
             "daily_drawdown_floor": self.daily_drawdown_floor,
             "daily_halt_active": self.daily_halt_active,
             "hard_floor_breached": self.hard_floor_breached,
+            "high_water_mark": self.high_water_mark,
+            "account_consec_daily_losses": self.account_consec_daily_losses,
             "symbol_consecutive_losses": dict(self.symbol_consecutive_losses),
             "symbol_daily_halted": dict(self.symbol_daily_halted),
         }
@@ -188,6 +201,8 @@ class RiskGuardian:
         self.daily_drawdown_floor = float(data.get("daily_drawdown_floor", self.daily_drawdown_floor))
         self.daily_halt_active = bool(data.get("daily_halt_active", False))
         self.hard_floor_breached = bool(data.get("hard_floor_breached", False))
+        self.high_water_mark = float(data.get("high_water_mark", self.high_water_mark))
+        self.account_consec_daily_losses = int(data.get("account_consec_daily_losses", 0))
         losses = data.get("symbol_consecutive_losses")
         if isinstance(losses, dict):
             self.symbol_consecutive_losses = {str(k): int(v) for k, v in losses.items()}

@@ -26,6 +26,7 @@ from apexhunter.core.nightly_reconciler import NightlyReconciler
 from apexhunter.core.news_guardian import NewsGuardian
 from apexhunter.core.notifier import NotificationManager
 from apexhunter.core.persistence import BotPersistenceManager
+from apexhunter.core.regime_guardian import MarketRegimeGuardian
 from apexhunter.core.risk_guardian import RiskGuardian
 from apexhunter.core.spread_guardian import DynamicSpreadGuardian
 
@@ -85,6 +86,7 @@ class ApexHunterBot:
             atr_spread_mult=self.cfg.spread.atr_spread_mult,
             max_spread_sl_ratio=self.cfg.spread.max_spread_sl_ratio,
         )
+        self.regime_guardian = MarketRegimeGuardian(self.cfg.regime)
         self.reconciler = NightlyReconciler(config=self.cfg, logs_dir=resolved_log_dir)
 
         self._last_dc_bar_time: Dict[str, datetime] = {}
@@ -96,6 +98,8 @@ class ApexHunterBot:
         self._last_cb_alert_state: Optional[str] = None
         self._challenge_notified_phase: Optional[int] = None
         self._weekend_paused_notified: Optional[bool] = None
+        self._current_regime_label: str = "NORMAL 1.00x"
+        self._last_notified_regime_state: Optional[str] = None
 
         saved_state = self.persistence.load_state()
         self.risk_guardian.load_from_dict(saved_state.get("daily_risk_state"))
@@ -147,6 +151,21 @@ class ApexHunterBot:
                 prev = self._active_news_shield_summary
                 self._active_news_shield_summary = None
                 self.notifier.notify_news_shield_lifted(prev)
+
+        if self.cfg.regime.enabled:
+            reg_quick = self.regime_guardian.evaluate(
+                None,
+                balance=acct["balance"],
+                equity=acct["equity"],
+                day_start_anchor=self.risk_guardian.day_start_anchor,
+                high_water_mark=self.risk_guardian.high_water_mark,
+                account_consec_losses=self.risk_guardian.account_consec_daily_losses,
+            )
+            if reg_quick.state in ("PAUSED", "DEFENSIVE"):
+                self._current_regime_label = f"{reg_quick.state} {reg_quick.risk_multiplier:.2f}x"
+                if reg_quick.state != self._last_notified_regime_state:
+                    self._last_notified_regime_state = reg_quick.state
+                    self.notifier.notify_regime_change(reg_quick.state, reg_quick.risk_multiplier, reg_quick.reason)
 
         is_weekend = (now_utc.weekday() in (5, 6)) or (now_utc.weekday() == 4 and now_utc.hour >= 21)
         if self._weekend_paused_notified is None:
@@ -428,6 +447,35 @@ class ApexHunterBot:
             return None
         return bid, ask
 
+    def _size_with_regime(
+        self, now_utc: datetime, engine: str, sym: str, df: pd.DataFrame, acct: Dict[str, float], spread: float
+    ) -> Optional[Tuple[float, float]]:
+        assess = self.regime_guardian.evaluate(
+            df,
+            balance=acct["balance"],
+            equity=acct["equity"],
+            day_start_anchor=self.risk_guardian.day_start_anchor,
+            high_water_mark=self.risk_guardian.high_water_mark,
+            account_consec_losses=self.risk_guardian.account_consec_daily_losses,
+        )
+        self._current_regime_label = f"{assess.state.split('_')[0]} {assess.risk_multiplier:.2f}x"
+        if assess.state != self._last_notified_regime_state:
+            if self._last_notified_regime_state is not None or assess.state in ("PAUSED", "DEFENSIVE", "PRIME_EXPANSION"):
+                self.notifier.notify_regime_change(assess.state, assess.risk_multiplier, assess.reason)
+            self._last_notified_regime_state = assess.state
+
+        if assess.risk_multiplier <= 0.0:
+            self._log_skip_once(now_utc, engine, sym, "SKIPPED_REGIME_HALT", assess.reason, spread=spread)
+            return None
+
+        risk_usd = self.risk_guardian.calculate_fitted_risk_usd(
+            acct["balance"], acct["equity"], regime_mult=assess.risk_multiplier,
+        )
+        if risk_usd <= 0:
+            self._log_skip_once(now_utc, engine, sym, "SKIPPED_RISK_CB", "Fitted risk USD <= 0", spread=spread)
+            return None
+        return risk_usd, assess.risk_multiplier
+
     def _execute_dc_signal(
         self, now_utc: datetime, sig: DCPureSignal, broker_sym: str, acct: Dict[str, float], df: pd.DataFrame
     ) -> None:
@@ -448,10 +496,10 @@ class ApexHunterBot:
         tp2 = entry + sig.tp2_distance if sig.direction == 1 else entry - sig.tp2_distance
         be_lock = entry + sig.be_lock_distance + spread if sig.direction == 1 else entry - sig.be_lock_distance - spread
 
-        risk_usd = self.risk_guardian.calculate_fitted_risk_usd(acct["balance"], acct["equity"])
-        if risk_usd <= 0:
-            self._log_skip_once(now_utc, "DC_V2", sig.symbol, "SKIPPED_RISK_CB", "Fitted risk USD <= 0", spread=spread)
+        sized = self._size_with_regime(now_utc, "DC_V2", sig.symbol, df, acct, spread)
+        if sized is None:
             return
+        risk_usd, reg_mult = sized
         lots = self.risk_guardian.calculate_lot_size(
             entry, sl, specs["tick_size"], specs["tick_value"],
             specs["volume_min"], specs["volume_step"], specs["volume_max"], risk_usd,
@@ -472,7 +520,7 @@ class ApexHunterBot:
             })
             self.notifier.notify_trade_entry(
                 "DC_V2", sig.symbol, broker_sym, "BUY" if sig.direction == 1 else "SELL",
-                lots, entry, sl, tp2, risk_usd, self.cfg.risk.normal_risk_pct * 100.0, ticket, spread=spread,
+                lots, entry, sl, tp2, risk_usd, self.cfg.risk.normal_risk_pct * 100.0 * reg_mult, ticket, spread=spread,
             )
 
     def _execute_fx_signal(
@@ -488,10 +536,10 @@ class ApexHunterBot:
         if quote is None or specs is None:
             return
         spread = max(0.0, quote[1] - quote[0])
-        risk_usd = self.risk_guardian.calculate_fitted_risk_usd(acct["balance"], acct["equity"])
-        if risk_usd <= 0:
-            self._log_skip_once(now_utc, "LK_FX", sig.symbol, "SKIPPED_RISK_CB", "Fitted risk USD <= 0", spread=spread)
+        sized = self._size_with_regime(now_utc, "LK_FX", sig.symbol, df, acct, spread)
+        if sized is None:
             return
+        risk_usd, reg_mult = sized
         lots = self.risk_guardian.calculate_lot_size(
             sig.entry_price, sig.sl_price, specs["tick_size"], specs["tick_value"],
             specs["volume_min"], specs["volume_step"], specs["volume_max"], risk_usd,
@@ -516,7 +564,7 @@ class ApexHunterBot:
             self.notifier.notify_trade_entry(
                 "LK_FX", sig.symbol, broker_sym, "BUY" if sig.direction == 1 else "SELL",
                 lots, sig.entry_price, sig.sl_price, sig.tp3_price, risk_usd,
-                self.cfg.risk.normal_risk_pct * 100.0, ticket, spread=spread,
+                self.cfg.risk.normal_risk_pct * 100.0 * reg_mult, ticket, spread=spread,
             )
 
     def _run_nightly_audit_async(self, audit_date: date) -> None:
@@ -711,6 +759,7 @@ class ApexHunterBot:
                             tick_idx=tick_idx, paper_mode=self.paper_mode, now_utc=now_utc,
                             equity=acct["equity"], xau_quote=xau_q, nas_quote=nas_q,
                             open_pos_labels=pos_labels, news_badge=news_badge,
+                            regime_badge=self._current_regime_label,
                         ))
                     except Exception as exc:
                         self.logger.error("Polling cycle error: %s", exc)

@@ -13,6 +13,7 @@ Institutional multi-asset MetaTrader 5 trading system engineered for prop-firm c
 | **Risk Guardian** | `apexhunter/core/risk_guardian.py` | `1.0%` dynamic risk, `4.0%` Daily CB + Emergency Equity Flatten (`00:00` MT5 Server Auto-DST `GMT+2/3`), `8.5%` Floor CB (`0.20%` recovery), `10.0%` Hard Floor |
 | **News Guardian** | `apexhunter/core/news_guardian.py` | Forex Factory High-Impact JSON feed, auto-currency mapping, `15m before → 15m after` entry embargo |
 | **Dynamic Spread Guardian** | `apexhunter/core/spread_guardian.py` | Broker-agnostic `2.5×` live rolling median + `25%` 5M ATR + `30%` SL ratio |
+| **Market Regime Guardian** | `apexhunter/core/regime_guardian.py` | Zero-lookahead 1H adaptive exposure: `1.25×` Prime Trend @ HWM, `0.50×` at `-2.0%` daily DD, `0.00×` pause after `3` consecutive losses |
 | **Symbol Resolver** | `apexhunter/core/asset_handler.py` | 4-stage semantic broker symbol resolver + MT5 Market Watch activation |
 | **Audit & Reconciler** | `apexhunter/core/audit_logger.py`, `nightly_reconciler.py` | Daily CSV/log stream + automatic `21:05 UTC` market-close bug detector |
 | **Remote Notifications** | `apexhunter/core/notifier.py` | Non-blocking Telegram & Discord alerts (Entries, BE/Partials, Closes, Daily Summary, CBs, Milestones, News Shield, Nightly Audit) |

@@ -105,11 +105,24 @@ class SpreadConfig:
 
 
 @dataclass(frozen=True)
+class RegimeConfig:
+    enabled: bool = True
+    prime_risk_mult: float = 1.25
+    defensive_risk_mult: float = 0.50
+    prime_ci_max: float = 46.0
+    prime_er_min: float = 0.35
+    prime_vr_min: float = 0.90
+    daily_dd_throttle_pct: float = 0.020
+    daily_consec_loss_halt: int = 3
+
+
+@dataclass(frozen=True)
 class ApexHunterConfig:
     dc: DCPureV2Config = field(default_factory=DCPureV2Config)
     fx: LKForexConfig = field(default_factory=LKForexConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     news: NewsConfig = field(default_factory=NewsConfig)
     spread: SpreadConfig = field(default_factory=SpreadConfig)
+    regime: RegimeConfig = field(default_factory=RegimeConfig)
     broker_utc_offset_hours: Optional[int] = None  # None = auto DST (GMT+2 winter / GMT+3 summer)
     poll_interval_sec: float = 2.0

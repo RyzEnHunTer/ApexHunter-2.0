@@ -124,10 +124,10 @@ def render_control_menu(
     eng_tbl = Table(box=box.ROUNDED, border_style=border_col, show_header=True, header_style="bold bright_cyan", expand=True, width=w)
     eng_tbl.add_column("DC Pure V2 (M5)", justify="center")
     eng_tbl.add_column("LK Forex (M5/M15)", justify="center")
-    eng_tbl.add_column("News Shield", justify="center")
-    eng_tbl.add_column("Dynamic Spread", justify="center")
+    eng_tbl.add_column("News & Spread", justify="center")
+    eng_tbl.add_column("Regime Guardian", justify="center")
     eng_tbl.add_column("Alerts", justify="center")
-    eng_tbl.add_row("XAU, NAS, US30", "6 Major FX Pairs", "15m/15m Embargo", "Median+ATR+SL", alert_rich)
+    eng_tbl.add_row("XAU, NAS, US30", "6 Major FX Pairs", "15m + Dynamic", "0.5x/1.0x/1.25x", alert_rich)
     con.print(eng_tbl)
 
     # 5. Action Palette
@@ -160,6 +160,7 @@ def build_live_status_line(
     nas_quote: Optional[Tuple[float, float]] = None,
     open_pos_labels: Optional[List[str]] = None,
     news_badge: Optional[str] = None,
+    regime_badge: Optional[str] = None,
 ) -> Text:
     """Build the single-line Rich Live surveillance ticker matching DC Bot style."""
     frame = SPINNER_FRAMES[tick_idx % len(SPINNER_FRAMES)]
@@ -196,6 +197,10 @@ def build_live_status_line(
     if news_badge:
         t.append(" | ", style="bright_black")
         t.append(f"[NEWS SHIELD: {news_badge}]", style="bold bright_red")
+    if regime_badge:
+        t.append(" | ", style="bright_black")
+        r_style = "bold bright_red" if "PAUSED" in regime_badge else ("bold yellow" if "DEFENSIVE" in regime_badge else ("bold bright_green" if "PRIME" in regime_badge else "cyan"))
+        t.append(f"[{regime_badge}]", style=r_style)
 
     is_weekend = (now_utc.weekday() in (5, 6)) or (now_utc.weekday() == 4 and now_utc.hour >= 21)
     if open_pos_labels:
