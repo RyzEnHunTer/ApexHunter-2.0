@@ -143,6 +143,37 @@ class TestNotifierAndMenu(unittest.TestCase):
             bot._update_surveillance_alerts(now_utc + timedelta(minutes=32), acct_cb)
             bot.notifier.notify_circuit_breaker.assert_called_once()
 
+    def test_bot_dispatches_session_active_and_pause_alerts(self):
+        from datetime import datetime, timezone
+        from apexhunter.bot import ApexHunterBot
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = ApexHunterBot(
+                paper_mode=True,
+                state_file=os.path.join(tmpdir, "state.json"),
+                log_dir=tmpdir,
+            )
+            bot.notifier = MagicMock()
+
+            # Startup at 11:05 UTC (Tuesday) -> immediate ACTIVE session alert
+            t_start = datetime(2026, 12, 8, 11, 5, tzinfo=timezone.utc)
+            bot._update_session_notifications(t_start, is_startup=True)
+            bot.notifier.notify_session.assert_called_once()
+
+            # Repeated tick inside same 11:00 hour must not spam
+            bot.notifier.reset_mock()
+            bot._update_session_notifications(datetime(2026, 12, 8, 11, 40, tzinfo=timezone.utc))
+            bot.notifier.notify_session.assert_not_called()
+
+            # Crossing 12:00 UTC (NY FX Open) -> notifies ACTIVE NY FX session
+            bot._update_session_notifications(datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc))
+            bot.notifier.notify_session.assert_called_once()
+
+            # Crossing 21:00 UTC -> PAUSED EOD / Asian session notification
+            bot.notifier.reset_mock()
+            bot._update_session_notifications(datetime(2026, 12, 8, 21, 0, tzinfo=timezone.utc))
+            bot.notifier.notify_trading_paused.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

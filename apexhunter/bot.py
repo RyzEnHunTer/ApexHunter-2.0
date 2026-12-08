@@ -97,7 +97,7 @@ class ApexHunterBot:
         self._active_news_shield_summary: Optional[str] = None
         self._last_cb_alert_state: Optional[str] = None
         self._challenge_notified_phase: Optional[int] = None
-        self._weekend_paused_notified: Optional[bool] = None
+        self._last_session_state: Optional[str] = None
         self._current_regime_label: str = "NORMAL 1.00x"
         self._last_notified_regime_state: Optional[str] = None
 
@@ -107,6 +107,53 @@ class ApexHunterBot:
             self.risk_guardian.high_water_mark = max(
                 self.risk_guardian.high_water_mark, float(self.account_cfg["high_water_mark"])
             )
+
+    _SESSION_META = {
+        "PAUSED_WEEKEND": (True, "Weekend Market Closed", "Weekly FX/Index market close reached.", "Sunday 22:05 UTC"),
+        "PAUSED_EOD_ASIA": (True, "Asian Range / EOD Session (20:55-07:00 UTC)", "Entries paused while Asian liquidity range forms.", "07:00 UTC (12:30 IST) London Open"),
+        "PAUSED_LATE_EVENING": (True, "Late NY Session (19:00-20:54 UTC)", "New entries paused; managing open runners until EOD flatten.", "07:00 UTC (12:30 IST) London Open"),
+        "ACTIVE_LONDON": (False, "London Session (07:00-11:00 UTC)", "ACTIVE — DC XAUUSD & LK London Killzone (EURUSD/GBPUSD)", ""),
+        "ACTIVE_PRE_NY": (False, "Pre-NY Gold Session (11:00-12:00 UTC)", "ACTIVE — DC XAUUSD Live | LK NY Opens 12:00 UTC", ""),
+        "ACTIVE_NY_FX": (False, "New York FX Session (12:00-14:00 UTC)", "ACTIVE — LK 6 FX Pairs Live | US Indices Open 14:00 UTC", ""),
+        "ACTIVE_NY_FULL": (False, "New York Prime Overlap (14:00-17:00 UTC)", "ACTIVE — DC (XAU/NAS/US30) & LK (6 FX Pairs) All Live", ""),
+        "ACTIVE_NY_CLOSE": (False, "NY Afternoon Window (17:00-19:00 UTC)", "ACTIVE — DC (XAU/NAS/US30) Live Until 19:00 UTC", ""),
+    }
+
+    @staticmethod
+    def get_session_state(now_utc: datetime) -> str:
+        """Classify current UTC timestamp into active trading or paused session window."""
+        wd, hr, mn = now_utc.weekday(), now_utc.hour, now_utc.minute
+        if wd in (5, 6) or (wd == 4 and hr >= 21) or (wd == 6 and hr < 22):
+            if not (wd == 6 and (hr > 22 or (hr == 22 and mn >= 5))):
+                return "PAUSED_WEEKEND"
+        if hr >= 21 or (hr == 20 and mn >= 55) or hr < 7:
+            return "PAUSED_EOD_ASIA"
+        if hr in (7, 8, 9, 10):
+            return "ACTIVE_LONDON"
+        if hr == 11:
+            return "ACTIVE_PRE_NY"
+        if hr in (12, 13):
+            return "ACTIVE_NY_FX"
+        if hr in (14, 15, 16):
+            return "ACTIVE_NY_FULL"
+        if hr in (17, 18):
+            return "ACTIVE_NY_CLOSE"
+        return "PAUSED_LATE_EVENING"
+
+    def _update_session_notifications(self, now_utc: datetime, is_startup: bool = False) -> None:
+        state = self.get_session_state(now_utc)
+        prev = self._last_session_state
+        if not is_startup and state == prev:
+            return
+        self._last_session_state = state
+        is_paused, title, detail, resume_str = self._SESSION_META[state]
+        nfp_note = " [NFP FRIDAY: DC PAUSED]" if (now_utc.weekday() == 4 and now_utc.day <= 7) else ""
+        if is_paused:
+            self.notifier.notify_trading_paused(title, f"{detail}{nfp_note}", resume_str)
+        else:
+            if not is_startup and prev and prev.startswith("PAUSED_"):
+                self.notifier.notify_trading_resumed(title, f"{detail}{nfp_note}")
+            self.notifier.notify_session(title, f"{detail}{nfp_note}")
 
     def _compute_daily_metrics(self, acct: Dict[str, float]) -> Tuple[float, float, float, float]:
         anchor = float(self.risk_guardian.day_start_anchor or self.cfg.risk.baseline_capital)
@@ -176,17 +223,7 @@ class ApexHunterBot:
                     self._last_notified_regime_state = "NORMAL"
                     self.notifier.notify_regime_change("NORMAL", 1.0, "Regime recovered to normal exposure")
 
-        is_weekend = (now_utc.weekday() in (5, 6)) or (now_utc.weekday() == 4 and now_utc.hour >= 21)
-        if self._weekend_paused_notified is None:
-            self._weekend_paused_notified = is_weekend
-        elif is_weekend and not self._weekend_paused_notified:
-            self._weekend_paused_notified = True
-            self.notifier.notify_trading_paused(
-                "WEEKEND MARKET CLOSED", "Weekly FX/Index market close reached.", "Sunday 22:05 UTC",
-            )
-        elif not is_weekend and self._weekend_paused_notified:
-            self._weekend_paused_notified = False
-            self.notifier.notify_trading_resumed("MARKET OPEN", "Weekly FX/Index surveillance resumed.")
+        self._update_session_notifications(now_utc, is_startup=False)
 
         if self.account_cfg.get("account_lifecycle", "").lower() == "challenge":
             phase = int(self.account_cfg.get("current_phase", 1))
@@ -751,6 +788,7 @@ class ApexHunterBot:
             max_floor_cb_pct=self.cfg.risk.max_floor_cb_pct * 100.0,
             hard_floor_pct=self.cfg.risk.hard_floor_pct * 100.0,
         )
+        self._update_session_notifications(datetime.now(timezone.utc), is_startup=True)
         with Live(console=con, refresh_per_second=4, transient=False) as live:
             shutdown_reason = "Terminated"
             try:
