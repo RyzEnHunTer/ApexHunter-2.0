@@ -318,6 +318,24 @@ class ApexHunterBot:
     def can_open_fx_trade(self, current_fx_open_count: int) -> bool:
         return current_fx_open_count < self.cfg.fx.max_open_trades
 
+    def _count_open_fx_groups(self) -> int:
+        """Count distinct open FX trade groups (3 split tickets for 1 signal = 1 open slot)."""
+        state = self.persistence.load_state()
+        open_positions = state.get("open_positions", {})
+        tracked_tickets = set()
+        fx_groups = 0
+        for pos in open_positions.values():
+            tks = [int(t) for t in (pos.get("tickets") or [pos.get("ticket", 0)]) if t]
+            tracked_tickets.update(tks)
+            if pos.get("strategy") == "LK_FX":
+                fx_groups += 1
+
+        unmanaged_syms = set()
+        for p in self.bridge.get_open_positions([self.cfg.fx.magic_number]):
+            if int(p.ticket) not in tracked_tickets:
+                unmanaged_syms.add(self.asset_handler.broker_to_canonical.get(p.symbol, p.symbol))
+        return fx_groups + len(unmanaged_syms)
+
     def has_open_position_for_symbol(self, symbol: str) -> bool:
         state = self.persistence.load_state()
         for pos in state.get("open_positions", {}).values():
@@ -407,10 +425,14 @@ class ApexHunterBot:
 
         if strat == "LK_FX":
             tickets = [int(t) for t in (pos_data.get("tickets") or [ticket])]
-            if len(tickets) > 1 or pos_data.get("ticket_tps"):
+            if len(tickets) > 1 or pos_data.get("is_split_group"):
                 if not pos_data.get("be_applied"):
                     tp1 = float(pos_data["tp1_price"])
-                    if (check_price >= tp1) if direction == 1 else (check_price <= tp1):
+                    hit_tp1 = (check_price >= tp1) if direction == 1 else (check_price <= tp1)
+                    if hit_tp1 and not pos_data.get("be_triggered"):
+                        pos_data["be_triggered"] = True
+                        self.persistence.save_position(group_id, pos_data)
+                    if pos_data.get("be_triggered"):
                         live_set = {p.ticket for p in self.bridge.get_open_positions()}
                         open_tks = [t for t in tickets if t in live_set]
                         if open_tks:
@@ -548,8 +570,11 @@ class ApexHunterBot:
                     pos["closed_tickets"] = sorted(closed_set)
                     pos["closed_pnl_accum"] = accum
                     if open_tks:
+                        tp1_tk = pos.get("tp1_ticket", tickets[0] if len(tickets) > 1 else None)
+                        if tp1_tk is not None and int(tp1_tk) in newly_closed:
+                            pos["be_triggered"] = True
                         self.persistence.save_position(gid, pos)
-                        if tickets[0] in newly_closed and not pos.get("be_applied"):
+                        if pos.get("be_triggered") and not pos.get("be_applied"):
                             self._apply_fx_group_be(gid, pos, open_tks, now_utc)
                     else:
                         if has_pnl:
@@ -674,6 +699,8 @@ class ApexHunterBot:
                 be_lock = entry + sig.be_lock_distance + spread if sig.direction == 1 else entry - sig.be_lock_distance - spread
                 if snap.get("sl", 0.0) > 0:
                     sl = float(snap["sl"])
+                if abs(float(snap.get("tp", tp2)) - tp2) > float(specs.get("point", 0.0)):
+                    self.bridge.modify_sl_tp(ticket, sl, tp2)
             self.audit_logger.log_evaluation(
                 now_utc, "DC_V2", sig.symbol, sig.bar_time, "EXECUTED", f"Ticket #{ticket} lots={lots}",
                 entry_price=entry, sl_price=sl, tp_price=tp2, spread=spread,
@@ -721,6 +748,7 @@ class ApexHunterBot:
         opened_tickets: List[int] = []
         opened_vols: List[float] = []
         opened_tps: List[float] = []
+        tp1_tk: Optional[int] = None
         for idx, (s_vol, s_tp) in enumerate(splits):
             tk = self.bridge.place_market_order(
                 broker_sym, sig.direction, s_vol, sig.sl_price, s_tp, self.cfg.fx.magic_number, f"AH2_LK_FX_T{idx + 1}",
@@ -729,6 +757,8 @@ class ApexHunterBot:
                 opened_tickets.append(tk)
                 opened_vols.append(s_vol)
                 opened_tps.append(s_tp)
+                if idx == 0 and len(splits) > 1:
+                    tp1_tk = tk
 
         if opened_tickets:
             total_filled = round(sum(opened_vols), 2)
@@ -741,12 +771,13 @@ class ApexHunterBot:
             self.persistence.save_position(f"FX_{opened_tickets[0]}", {
                 "strategy": "LK_FX", "symbol": sig.symbol, "broker_symbol": broker_sym,
                 "ticket": opened_tickets[0], "tickets": opened_tickets,
+                "tp1_ticket": tp1_tk, "is_split_group": len(opened_tickets) > 1,
                 "ticket_vols": opened_vols, "ticket_tps": opened_tps,
                 "direction": sig.direction, "volume": total_filled,
                 "entry_price": sig.entry_price, "sl_price": sig.sl_price,
                 "tp1_price": sig.tp1_price, "tp2_price": sig.tp2_price,
                 "tp3_price": sig.tp3_price, "be_lock_price": sig.be_lock_price,
-                "tp1_hit": False, "tp2_hit": False, "be_applied": False,
+                "tp1_hit": False, "tp2_hit": False, "be_triggered": False, "be_applied": False,
                 "closed_tickets": [], "closed_pnl_accum": 0.0,
             })
             self.notifier.notify_trade_entry(
@@ -848,7 +879,7 @@ class ApexHunterBot:
                 self._execute_dc_signal(now_utc, sig, match.broker_symbol, acct, df)
                 acct = self.bridge.get_account_summary()
 
-        open_fx = len(self.bridge.get_open_positions([self.cfg.fx.magic_number]))
+        open_fx = self._count_open_fx_groups()
         for sym in self.cfg.fx.symbols:
             if not self.can_open_fx_trade(open_fx):
                 self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_MAX_FX_OPEN", f"open_fx={open_fx}")

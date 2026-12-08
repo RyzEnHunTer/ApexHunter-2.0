@@ -15,14 +15,14 @@ from apexhunter.core.mt5_bridge import MT5Bridge
 from apexhunter.core.nightly_reconciler import ExpectedSignal, LiveDealRecord, NightlyReconciler
 
 
-def _dummy_m5_df(bars: int = 350, price: float = 1.1000) -> pd.DataFrame:
+def _dummy_m5_df(bars: int = 350, price: float = 1.1000, step: float = 0.0001, range_pad: float = 0.0003) -> pd.DataFrame:
     idx = pd.date_range("2026-10-01 00:00", periods=bars, freq="5min", tz="UTC")
-    close = price + np.arange(bars) * 0.0001
+    close = price + np.arange(bars) * step
     return pd.DataFrame(
         {
-            "open": close - 0.0001,
-            "high": close + 0.0003,
-            "low": close - 0.0003,
+            "open": close - step,
+            "high": close + range_pad,
+            "low": close - range_pad,
             "close": close,
             "tick_volume": 100.0,
         },
@@ -165,6 +165,65 @@ class TestExecutionHardening(unittest.TestCase):
             self.assertEqual(report["status"], "GREEN")
             self.assertEqual(report["counts"]["phantom_bugs"], 0)
             self.assertEqual(report["counts"]["matched"], 1)
+
+    def test_3_split_eurusd_counts_as_1_open_fx_slot_not_3(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = ApexHunterBot(
+                config=ApexHunterConfig(),
+                paper_mode=False,
+                state_file=os.path.join(tmpdir, "state.json"),
+                log_dir=tmpdir,
+            )
+            bot.persistence.save_position("FX_701", {
+                "strategy": "LK_FX", "symbol": "EURUSD", "broker_symbol": "EURUSD",
+                "ticket": 701, "tickets": [701, 702, 703], "is_split_group": True,
+                "direction": 1, "volume": 0.10, "entry_price": 1.10, "sl_price": 1.095,
+                "tp1_price": 1.1125, "tp2_price": 1.1225, "tp3_price": 1.1375,
+                "be_lock_price": 1.1025,
+            })
+            bot.bridge.get_open_positions = MagicMock(return_value=[
+                SimpleNamespace(ticket=701, symbol="EURUSD", magic=bot.cfg.fx.magic_number),
+                SimpleNamespace(ticket=702, symbol="EURUSD", magic=bot.cfg.fx.magic_number),
+                SimpleNamespace(ticket=703, symbol="EURUSD", magic=bot.cfg.fx.magic_number),
+            ])
+            open_fx_count = bot._count_open_fx_groups()
+            self.assertEqual(open_fx_count, 1)
+            self.assertTrue(bot.can_open_fx_trade(open_fx_count))
+
+    def test_dc_v2_actual_fill_calibration_syncs_server_tp2(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bot = ApexHunterBot(
+                config=ApexHunterConfig(),
+                paper_mode=False,
+                state_file=os.path.join(tmpdir, "state.json"),
+                log_dir=tmpdir,
+            )
+            from apexhunter.core.dc_pure_v2 import DCPureSignal
+            now_utc = datetime(2026, 12, 8, 14, 5, tzinfo=timezone.utc)
+            bot.risk_guardian.reset_daily_if_new_day(now_utc, 5000.0, 5000.0)
+            bot.bridge.get_symbol_tick = MagicMock(return_value=(2650.0, 2650.2))
+            bot.bridge.get_symbol_specs = MagicMock(return_value={
+                "digits": 2, "point": 0.01, "tick_size": 0.01, "tick_value": 1.0,
+                "volume_min": 0.01, "volume_step": 0.01, "volume_max": 100.0,
+            })
+            bot.bridge.place_market_order = MagicMock(return_value=991)
+            # Simulated +2.00 positive/negative fill slippage vs quote 2650.20
+            bot.bridge.get_position_snapshot = MagicMock(return_value={
+                "price_open": 2652.20, "sl": 2640.20, "tp": 2675.20, "volume": 0.05,
+            })
+            bot.bridge.modify_sl_tp = MagicMock(return_value=True)
+            sig = DCPureSignal(
+                symbol="XAUUSD", direction=1, bar_time=now_utc, close_price=2650.0,
+                sl_distance=10.0, tp1_distance=12.0, be_lock_distance=4.0, tp2_distance=25.0,
+                adx_1h=25.0, stretch_ratio=0.8, bars_since_1h_flip=8, reason="Test slippage sync",
+            )
+            bot._execute_dc_signal(
+                now_utc, sig, "XAUUSD", {"balance": 5000.0, "equity": 5000.0},
+                _dummy_m5_df(price=2650.0, step=0.5, range_pad=2.0),
+            )
+            pos = bot.persistence.load_state()["open_positions"]["DC_991"]
+            self.assertAlmostEqual(pos["tp2_price"], 2677.20)
+            bot.bridge.modify_sl_tp.assert_called_once_with(991, 2640.20, 2677.20)
 
 
 if __name__ == "__main__":
