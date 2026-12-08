@@ -11,7 +11,7 @@ import os
 import threading
 import time
 from datetime import date, datetime, timezone
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -29,6 +29,47 @@ from apexhunter.core.persistence import BotPersistenceManager
 from apexhunter.core.regime_guardian import MarketRegimeGuardian
 from apexhunter.core.risk_guardian import RiskGuardian
 from apexhunter.core.spread_guardian import DynamicSpreadGuardian
+
+
+def split_fx_order_tiers(
+    total_lots: float,
+    tp_prices: List[float],
+    tiers: Tuple[Tuple[float, float], ...],
+    volume_min: float = 0.01,
+    volume_step: float = 0.01,
+) -> List[Tuple[float, float]]:
+    """Split total FX volume across 3 server-side TP orders (30/30/40) with micro-lot fallbacks."""
+    step = volume_step if volume_step > 0 else 0.01
+    vmin = volume_min if volume_min > 0 else 0.01
+    total = round(round(float(total_lots) / step) * step, 2)
+    if total < vmin:
+        total = vmin
+
+    tp1 = tp_prices[0]
+    tp_last = tp_prices[-1]
+    if total < (vmin * 2.0) - 1e-9:
+        return [(total, tp1)]
+    if total < (vmin * 3.0) - 1e-9 or len(tp_prices) < 3:
+        v1 = vmin
+        v2 = round(total - v1, 2)
+        return [(v1, tp1), (v2, tp_last)]
+
+    w1 = tiers[0][1] if len(tiers) > 0 else 0.30
+    w2 = tiers[1][1] if len(tiers) > 1 else 0.30
+    v1 = max(vmin, round(round((total * w1) / step) * step, 2))
+    v2 = max(vmin, round(round((total * w2) / step) * step, 2))
+    v3 = round(total - v1 - v2, 2)
+    while v3 < vmin - 1e-9:
+        if v2 - step >= vmin - 1e-9:
+            v2 = round(v2 - step, 2)
+        elif v1 - step >= vmin - 1e-9:
+            v1 = round(v1 - step, 2)
+        else:
+            break
+        v3 = round(total - v1 - v2, 2)
+    if v3 < vmin - 1e-9:
+        return [(v1, tp1), (round(total - v1, 2), tp_last)]
+    return [(v1, tp_prices[0]), (v2, tp_prices[1]), (v3, tp_prices[2])]
 
 
 class ApexHunterBot:
@@ -346,7 +387,11 @@ class ApexHunterBot:
             if pos_data.get("be_applied"):
                 return
             tp1 = float(pos_data["tp1_price"])
-            if (check_price >= tp1) if direction == 1 else (check_price <= tp1):
+            hit_tp1 = (check_price >= tp1) if direction == 1 else (check_price <= tp1)
+            if hit_tp1 and not pos_data.get("be_triggered"):
+                pos_data["be_triggered"] = True
+                self.persistence.save_position(group_id, pos_data)
+            if pos_data.get("be_triggered"):
                 if self.bridge.modify_sl_tp(ticket, float(pos_data["be_lock_price"]), float(pos_data["tp2_price"])):
                     pos_data["be_applied"] = True
                     self.persistence.save_position(group_id, pos_data)
@@ -361,6 +406,17 @@ class ApexHunterBot:
             return
 
         if strat == "LK_FX":
+            tickets = [int(t) for t in (pos_data.get("tickets") or [ticket])]
+            if len(tickets) > 1 or pos_data.get("ticket_tps"):
+                if not pos_data.get("be_applied"):
+                    tp1 = float(pos_data["tp1_price"])
+                    if (check_price >= tp1) if direction == 1 else (check_price <= tp1):
+                        live_set = {p.ticket for p in self.bridge.get_open_positions()}
+                        open_tks = [t for t in tickets if t in live_set]
+                        if open_tks:
+                            self._apply_fx_group_be(group_id, pos_data, open_tks, now_utc)
+                return
+
             vol = float(pos_data["volume"])
             broker_sym = pos_data["broker_symbol"]
             if not pos_data.get("tp1_hit"):
@@ -369,17 +425,18 @@ class ApexHunterBot:
                     close_vol = round(vol * self.cfg.fx.tiers[0][1], 2)
                     if close_vol >= 0.01:
                         self.bridge.close_position_partial(ticket, broker_sym, close_vol)
-                    self.bridge.modify_sl_tp(ticket, float(pos_data["be_lock_price"]), float(pos_data["tp3_price"]))
-                    pos_data["tp1_hit"] = True
-                    self.persistence.save_position(group_id, pos_data)
-                    self.audit_logger.log_evaluation(
-                        now_utc, "LK_FX", pos_data["symbol"], None, "TP1_PARTIAL", "TP1 2.5R partial + BE +0.5R",
-                        sl_price=float(pos_data["be_lock_price"]),
-                    )
-                    self.notifier.notify_trade_update(
-                        pos_data["symbol"], "LK_FX", "TP1 PARTIAL + BE (+0.5R)",
-                        f"Ticket #{ticket} partial {close_vol:.2f} lots | SL -> {float(pos_data['be_lock_price']):.5f}",
-                    )
+                    if self.bridge.modify_sl_tp(ticket, float(pos_data["be_lock_price"]), float(pos_data["tp3_price"])):
+                        pos_data["tp1_hit"] = True
+                        pos_data["be_applied"] = True
+                        self.persistence.save_position(group_id, pos_data)
+                        self.audit_logger.log_evaluation(
+                            now_utc, "LK_FX", pos_data["symbol"], None, "TP1_PARTIAL", "TP1 2.5R partial + BE +0.5R",
+                            sl_price=float(pos_data["be_lock_price"]),
+                        )
+                        self.notifier.notify_trade_update(
+                            pos_data["symbol"], "LK_FX", "TP1 PARTIAL + BE (+0.5R)",
+                            f"Ticket #{ticket} partial {close_vol:.2f} lots | SL -> {float(pos_data['be_lock_price']):.5f}",
+                        )
             elif not pos_data.get("tp2_hit"):
                 tp2 = float(pos_data["tp2_price"])
                 if (check_price >= tp2) if direction == 1 else (check_price <= tp2):
@@ -396,29 +453,66 @@ class ApexHunterBot:
                         f"Ticket #{ticket} partial {close_vol:.2f} lots closed at 4.5R",
                     )
 
+    def _apply_fx_group_be(
+        self, gid: str, pos: Dict[str, Any], open_tks: List[int], now_utc: datetime
+    ) -> None:
+        tickets = [int(t) for t in (pos.get("tickets") or [pos["ticket"]])]
+        tps = [float(x) for x in (pos.get("ticket_tps") or [pos["tp3_price"]] * len(tickets))]
+        tp_map = {tickets[i]: tps[i] if i < len(tps) else float(pos["tp3_price"]) for i in range(len(tickets))}
+        be_sl = float(pos["be_lock_price"])
+        all_ok = True
+        for tk in open_tks:
+            if not self.bridge.modify_sl_tp(tk, be_sl, tp_map.get(tk, float(pos["tp3_price"]))):
+                all_ok = False
+        if all_ok and open_tks:
+            pos["be_applied"] = True
+            pos["tp1_hit"] = True
+            self.persistence.save_position(gid, pos)
+            self.audit_logger.log_evaluation(
+                now_utc, "LK_FX", pos["symbol"], None, "TP1_PARTIAL", f"BE +0.5R locked on {open_tks}",
+                sl_price=be_sl,
+            )
+            self.notifier.notify_trade_update(
+                pos["symbol"], "LK_FX", "TP1 FILLED + BE (+0.5R)",
+                f"Runners {open_tks} SL moved to {be_sl:.5f}",
+            )
+
     def _close_and_record(self, gid: str, pos: Dict[str, Any], reason: str) -> None:
-        ticket = int(pos["ticket"])
-        self.logger.warning("[%s] Closing %s (#%s)", reason, pos["symbol"], ticket)
-        self.bridge.close_position_partial(ticket, pos["broker_symbol"], float(pos["volume"]))
-        closed_pnl = self.bridge.get_ticket_closed_pnl(ticket)
-        if closed_pnl is not None:
-            self.risk_guardian.record_trade_result(pos["symbol"], is_loss=(closed_pnl < 0))
+        tickets = [int(t) for t in (pos.get("tickets") or [pos["ticket"]])]
+        vols = [float(v) for v in (pos.get("ticket_vols") or [pos["volume"]])]
+        already_closed = set(int(t) for t in pos.get("closed_tickets", []))
+        live_map = {p.ticket: p for p in self.bridge.get_open_positions()}
+        self.logger.warning("[%s] Closing %s (%s)", reason, pos["symbol"], tickets)
+
+        total_pnl: Optional[float] = float(pos.get("closed_pnl_accum", 0.0)) if already_closed else None
+        for idx, tk in enumerate(tickets):
+            if tk in already_closed:
+                continue
+            if tk in live_map or not live_map:
+                v = float(live_map[tk].volume) if tk in live_map else (vols[idx] if idx < len(vols) else float(pos["volume"]))
+                self.bridge.close_position_partial(tk, pos["broker_symbol"], v)
+            p_tk = self.bridge.get_ticket_closed_pnl(tk)
+            if p_tk is not None:
+                total_pnl = (total_pnl or 0.0) + p_tk
+
+        if total_pnl is not None:
+            self.risk_guardian.record_trade_result(pos["symbol"], is_loss=(total_pnl < 0))
             self.save_daily_risk_state()
         self.audit_logger.log_evaluation(
             datetime.now(timezone.utc), pos["strategy"], pos["symbol"], None, "FORCE_CLOSED", reason,
         )
-        pnl_note = f" | PnL: ${closed_pnl:,.2f}" if closed_pnl is not None else ""
-        if closed_pnl is not None:
+        pnl_note = f" | PnL: ${total_pnl:,.2f}" if total_pnl is not None else ""
+        if total_pnl is not None:
             acct = self.bridge.get_account_summary()
             day_pnl, day_pnl_pct, daily_dd_pct, cushion = self._compute_daily_metrics(acct)
             self.notifier.notify_trade_closed(
-                pos["strategy"], pos["symbol"], ticket, reason, closed_pnl,
+                pos["strategy"], pos["symbol"], tickets[0], reason, total_pnl,
                 day_pnl=day_pnl, day_pnl_pct=day_pnl_pct, daily_dd_pct=daily_dd_pct,
                 remaining_cushion=cushion, daily_cb_pct=self.cfg.risk.daily_cb_pct * 100.0,
             )
         else:
             self.notifier.notify_trade_update(
-                pos["symbol"], pos["strategy"], "FORCE CLOSED", f"Ticket #{ticket} ({reason}){pnl_note}",
+                pos["symbol"], pos["strategy"], "FORCE CLOSED", f"Tickets {tickets} ({reason}){pnl_note}",
             )
         self.persistence.remove_position(gid)
 
@@ -437,21 +531,39 @@ class ApexHunterBot:
         )
 
         for gid, pos in list(open_positions.items()):
-            ticket = int(pos["ticket"])
-            if not self.paper_mode and ticket not in live_tickets:
-                closed_pnl = self.bridge.get_ticket_closed_pnl(ticket)
-                if closed_pnl is not None:
-                    self.risk_guardian.record_trade_result(pos["symbol"], is_loss=(closed_pnl < 0))
-                    self.save_daily_risk_state()
-                    day_pnl, day_pnl_pct, daily_dd_pct, cushion = self._compute_daily_metrics(acct)
-                    exit_lbl = "TAKE PROFIT / TARGET HIT" if closed_pnl > 0 else ("BREAKEVEN" if abs(closed_pnl) < 1.0 else "STOP LOSS HIT")
-                    self.notifier.notify_trade_closed(
-                        pos["strategy"], pos["symbol"], ticket, exit_lbl, closed_pnl,
-                        day_pnl=day_pnl, day_pnl_pct=day_pnl_pct, daily_dd_pct=daily_dd_pct,
-                        remaining_cushion=cushion, daily_cb_pct=self.cfg.risk.daily_cb_pct * 100.0,
-                    )
-                self.persistence.remove_position(gid)
-                continue
+            tickets = [int(t) for t in (pos.get("tickets") or [pos["ticket"]])]
+            if not self.paper_mode:
+                closed_set = set(int(t) for t in pos.get("closed_tickets", []))
+                newly_closed = [t for t in tickets if t not in live_tickets and t not in closed_set]
+                open_tks = [t for t in tickets if t in live_tickets]
+                if newly_closed:
+                    accum = float(pos.get("closed_pnl_accum", 0.0))
+                    has_pnl = bool(closed_set)
+                    for tk in newly_closed:
+                        p_tk = self.bridge.get_ticket_closed_pnl(tk)
+                        if p_tk is not None:
+                            accum += p_tk
+                            has_pnl = True
+                        closed_set.add(tk)
+                    pos["closed_tickets"] = sorted(closed_set)
+                    pos["closed_pnl_accum"] = accum
+                    if open_tks:
+                        self.persistence.save_position(gid, pos)
+                        if tickets[0] in newly_closed and not pos.get("be_applied"):
+                            self._apply_fx_group_be(gid, pos, open_tks, now_utc)
+                    else:
+                        if has_pnl:
+                            self.risk_guardian.record_trade_result(pos["symbol"], is_loss=(accum < 0))
+                            self.save_daily_risk_state()
+                            day_pnl, day_pnl_pct, daily_dd_pct, cushion = self._compute_daily_metrics(acct)
+                            exit_lbl = "TAKE PROFIT / TARGET HIT" if accum > 0 else ("BREAKEVEN" if abs(accum) < 1.0 else "STOP LOSS HIT")
+                            self.notifier.notify_trade_closed(
+                                pos["strategy"], pos["symbol"], tickets[0], exit_lbl, accum,
+                                day_pnl=day_pnl, day_pnl_pct=day_pnl_pct, daily_dd_pct=daily_dd_pct,
+                                remaining_cushion=cushion, daily_cb_pct=self.cfg.risk.daily_cb_pct * 100.0,
+                            )
+                        self.persistence.remove_position(gid)
+                        continue
 
             if not self.paper_mode:
                 if not cb_ok:
@@ -554,15 +666,24 @@ class ApexHunterBot:
             broker_sym, sig.direction, lots, sl, tp2, self.cfg.dc.magic_number, "AH2_DC_V2",
         )
         if ticket:
+            snap = self.bridge.get_position_snapshot(ticket)
+            if snap and snap.get("price_open", 0.0) > 0:
+                entry = float(snap["price_open"])
+                tp1 = entry + sig.tp1_distance if sig.direction == 1 else entry - sig.tp1_distance
+                tp2 = entry + sig.tp2_distance if sig.direction == 1 else entry - sig.tp2_distance
+                be_lock = entry + sig.be_lock_distance + spread if sig.direction == 1 else entry - sig.be_lock_distance - spread
+                if snap.get("sl", 0.0) > 0:
+                    sl = float(snap["sl"])
             self.audit_logger.log_evaluation(
                 now_utc, "DC_V2", sig.symbol, sig.bar_time, "EXECUTED", f"Ticket #{ticket} lots={lots}",
                 entry_price=entry, sl_price=sl, tp_price=tp2, spread=spread,
             )
             self.persistence.save_position(f"DC_{ticket}", {
                 "strategy": "DC_V2", "symbol": sig.symbol, "broker_symbol": broker_sym,
-                "ticket": ticket, "direction": sig.direction, "volume": lots,
+                "ticket": ticket, "tickets": [ticket], "direction": sig.direction, "volume": lots,
                 "entry_price": entry, "sl_price": sl, "tp1_price": tp1,
-                "be_lock_price": be_lock, "tp2_price": tp2, "be_applied": False,
+                "be_lock_price": be_lock, "tp2_price": tp2, "be_triggered": False, "be_applied": False,
+                "closed_tickets": [], "closed_pnl_accum": 0.0,
             })
             self.notifier.notify_trade_entry(
                 "DC_V2", sig.symbol, broker_sym, "BUY" if sig.direction == 1 else "SELL",
@@ -590,27 +711,48 @@ class ApexHunterBot:
             sig.entry_price, sig.sl_price, specs["tick_size"], specs["tick_value"],
             specs["volume_min"], specs["volume_step"], specs["volume_max"], risk_usd,
         )
-        ticket = self.bridge.place_market_order(
-            broker_sym, sig.direction, lots, sig.sl_price, sig.tp3_price, self.cfg.fx.magic_number, "AH2_LK_FX",
+        splits = split_fx_order_tiers(
+            lots,
+            [sig.tp1_price, sig.tp2_price, sig.tp3_price],
+            self.cfg.fx.tiers,
+            specs["volume_min"],
+            specs["volume_step"],
         )
-        if ticket:
+        opened_tickets: List[int] = []
+        opened_vols: List[float] = []
+        opened_tps: List[float] = []
+        for idx, (s_vol, s_tp) in enumerate(splits):
+            tk = self.bridge.place_market_order(
+                broker_sym, sig.direction, s_vol, sig.sl_price, s_tp, self.cfg.fx.magic_number, f"AH2_LK_FX_T{idx + 1}",
+            )
+            if tk:
+                opened_tickets.append(tk)
+                opened_vols.append(s_vol)
+                opened_tps.append(s_tp)
+
+        if opened_tickets:
+            total_filled = round(sum(opened_vols), 2)
             self._last_fx_entry_time[sig.symbol] = sig.bar_time
             self.audit_logger.log_evaluation(
-                now_utc, "LK_FX", sig.symbol, sig.bar_time, "EXECUTED", f"Ticket #{ticket} lots={lots}",
+                now_utc, "LK_FX", sig.symbol, sig.bar_time, "EXECUTED",
+                f"Tickets {opened_tickets} lots={total_filled}",
                 entry_price=sig.entry_price, sl_price=sig.sl_price, tp_price=sig.tp3_price, spread=spread,
             )
-            self.persistence.save_position(f"FX_{ticket}", {
+            self.persistence.save_position(f"FX_{opened_tickets[0]}", {
                 "strategy": "LK_FX", "symbol": sig.symbol, "broker_symbol": broker_sym,
-                "ticket": ticket, "direction": sig.direction, "volume": lots,
+                "ticket": opened_tickets[0], "tickets": opened_tickets,
+                "ticket_vols": opened_vols, "ticket_tps": opened_tps,
+                "direction": sig.direction, "volume": total_filled,
                 "entry_price": sig.entry_price, "sl_price": sig.sl_price,
                 "tp1_price": sig.tp1_price, "tp2_price": sig.tp2_price,
                 "tp3_price": sig.tp3_price, "be_lock_price": sig.be_lock_price,
-                "tp1_hit": False, "tp2_hit": False,
+                "tp1_hit": False, "tp2_hit": False, "be_applied": False,
+                "closed_tickets": [], "closed_pnl_accum": 0.0,
             })
             self.notifier.notify_trade_entry(
                 "LK_FX", sig.symbol, broker_sym, "BUY" if sig.direction == 1 else "SELL",
-                lots, sig.entry_price, sig.sl_price, sig.tp3_price, risk_usd,
-                self.cfg.risk.normal_risk_pct * 100.0 * reg_mult, ticket, spread=spread,
+                total_filled, sig.entry_price, sig.sl_price, sig.tp3_price, risk_usd,
+                self.cfg.risk.normal_risk_pct * 100.0 * reg_mult, opened_tickets[0], spread=spread,
             )
 
     def _run_nightly_audit_async(self, audit_date: date) -> None:

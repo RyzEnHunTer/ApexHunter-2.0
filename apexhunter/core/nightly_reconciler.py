@@ -180,6 +180,35 @@ class NightlyReconciler:
             ))
         return out
 
+    @staticmethod
+    def condense_split_deals(live_deals: List[LiveDealRecord], window_sec: float = 60.0) -> List[LiveDealRecord]:
+        """Group split server-side tickets (e.g., 3-way LK FX) from the same signal into 1 logical trade."""
+        ordered = sorted(live_deals, key=lambda d: d.time_utc)
+        grouped: List[LiveDealRecord] = []
+        for deal in ordered:
+            merged = False
+            for i, prev in enumerate(grouped):
+                if (
+                    prev.symbol == deal.symbol
+                    and prev.direction == deal.direction
+                    and prev.magic == deal.magic
+                    and abs((deal.time_utc - prev.time_utc).total_seconds()) <= window_sec
+                ):
+                    grouped[i] = LiveDealRecord(
+                        ticket=prev.ticket,
+                        symbol=prev.symbol,
+                        direction=prev.direction,
+                        time_utc=prev.time_utc,
+                        price=prev.price,
+                        volume=round(prev.volume + deal.volume, 4),
+                        magic=prev.magic,
+                    )
+                    merged = True
+                    break
+            if not merged:
+                grouped.append(deal)
+        return grouped
+
     def reconcile(
         self,
         target_date: date,
@@ -188,6 +217,7 @@ class NightlyReconciler:
         asset_handler: Optional[AssetHandler] = None,
     ) -> Dict[str, Any]:
         """Compare expected strategy signals vs live MT5 deals and emit forensic report."""
+        live_deals = self.condense_split_deals(live_deals)
         skips = self._load_audit_skips(target_date)
         runtime_errors = self._load_runtime_errors(target_date)
 

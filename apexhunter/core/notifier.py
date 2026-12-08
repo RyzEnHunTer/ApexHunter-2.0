@@ -690,7 +690,7 @@ class NotificationManager:
             {"name": "Matched / Skips", "value": f"{matched_c} / {skips_c}", "inline": True},
             {"name": "Discrepancies / Errors", "value": f"{disc_c} / {err_c}", "inline": True},
         ]
-        color = 0x00E676 if status == "PASS" else 0xFF1744
+        color = 0x00E676 if str(status).upper() in ("GREEN", "PASS") else 0xFF1744
         self._enqueue(
             tg_text,
             f"Nightly Reconciliation: {status} ({session_date})",

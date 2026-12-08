@@ -183,13 +183,18 @@ class MT5Bridge:
             return None
         bid, ask = tick
         digits = specs["digits"]
+        vol_min = specs["volume_min"]
+        vol_step = specs["volume_step"]
+        vol_max = specs["volume_max"]
+        snapped_vol = round(round(volume / vol_step) * vol_step, 2)
+        snapped_vol = max(vol_min, min(snapped_vol, vol_max))
         price = ask if direction == 1 else bid
         order_type = mt5.ORDER_TYPE_BUY if direction == 1 else mt5.ORDER_TYPE_SELL
 
         req = {
             "action": mt5.TRADE_ACTION_DEAL,
             "symbol": broker_symbol,
-            "volume": round(volume, 2),
+            "volume": snapped_vol,
             "type": order_type,
             "price": round(price, digits),
             "sl": round(sl, digits),
@@ -204,26 +209,96 @@ class MT5Bridge:
         if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
             self.logger.error("order_send failed on %s: %s", broker_symbol, res)
             return None
-        return int(res.order)
+        pos_id = int(getattr(res, "position", 0) or 0)
+        if pos_id <= 0 and getattr(res, "deal", 0):
+            try:
+                deals = mt5.history_deals_get(ticket=res.deal)
+                if deals:
+                    pos_id = int(getattr(deals[0], "position_id", 0) or 0)
+            except Exception:
+                pass
+        return pos_id if pos_id > 0 else int(res.order)
+
+    def get_position_snapshot(self, ticket: int) -> Optional[Dict[str, float]]:
+        """Return live open position open price, SL, TP, and volume if open on MT5."""
+        if not (MT5_AVAILABLE and self.connected):
+            return None
+        pos = mt5.positions_get(ticket=ticket)
+        if not pos:
+            return None
+        p = pos[0]
+        return {
+            "price_open": float(p.price_open),
+            "sl": float(p.sl),
+            "tp": float(p.tp),
+            "volume": float(p.volume),
+        }
 
     def modify_sl_tp(self, ticket: int, sl: float, tp: float) -> bool:
         if not (MT5_AVAILABLE and self.connected):
             return False
         pos = mt5.positions_get(ticket=ticket)
         if not pos:
+            self.logger.warning("modify_sl_tp: ticket #%s not found in open positions.", ticket)
             return False
         p = pos[0]
-        specs = self.get_symbol_specs(p.symbol)
-        digits = specs["digits"] if specs else 5
+        info = mt5.symbol_info(p.symbol)
+        digits = int(info.digits) if info else 5
+        point = float(info.point) if (info and info.point) else (10 ** (-digits))
+        stops_pts = max(
+            int(getattr(info, "trade_stops_level", 0) or 0) if info else 0,
+            int(getattr(info, "trade_freeze_level", 0) or 0) if info else 0,
+            1,
+        )
+        min_dist = stops_pts * point
+        is_buy = (p.type == mt5.ORDER_TYPE_BUY)
+        target_sl = float(sl)
+
+        # Already protected at or better than target SL
+        cur_sl = float(p.sl or 0.0)
+        if is_buy and cur_sl > 0 and cur_sl >= target_sl - point and abs(float(p.tp or 0.0) - tp) <= point:
+            return True
+        if (not is_buy) and cur_sl > 0 and cur_sl <= target_sl + point and abs(float(p.tp or 0.0) - tp) <= point:
+            return True
+
+        tick = self.get_symbol_tick(p.symbol)
+        if tick is not None:
+            bid, ask = tick
+            if is_buy and (bid - target_sl) < min_dist:
+                clamped = bid - min_dist
+                if cur_sl > 0 and clamped <= cur_sl:
+                    self.logger.warning(
+                        "modify_sl_tp deferred on BUY #%s (%s): bid=%.5f too close to target_sl=%.5f (min_dist=%.5f)",
+                        ticket, p.symbol, bid, target_sl, min_dist,
+                    )
+                    return False
+                target_sl = clamped
+            elif (not is_buy) and (target_sl - ask) < min_dist:
+                clamped = ask + min_dist
+                if cur_sl > 0 and clamped >= cur_sl:
+                    self.logger.warning(
+                        "modify_sl_tp deferred on SELL #%s (%s): ask=%.5f too close to target_sl=%.5f (min_dist=%.5f)",
+                        ticket, p.symbol, ask, target_sl, min_dist,
+                    )
+                    return False
+                target_sl = clamped
+
         req = {
             "action": mt5.TRADE_ACTION_SLTP,
             "position": ticket,
             "symbol": p.symbol,
-            "sl": round(sl, digits),
+            "sl": round(target_sl, digits),
             "tp": round(tp, digits),
         }
         res = mt5.order_send(req)
-        return res is not None and res.retcode == mt5.TRADE_RETCODE_DONE
+        no_chg = getattr(mt5, "TRADE_RETCODE_NO_CHANGES", 10025)
+        if res is not None and res.retcode in (mt5.TRADE_RETCODE_DONE, no_chg):
+            return True
+        self.logger.warning(
+            "modify_sl_tp failed on #%s (%s) sl=%.5f tp=%.5f -> %s",
+            ticket, p.symbol, round(target_sl, digits), round(tp, digits), res,
+        )
+        return False
 
     def get_ticket_closed_pnl(self, ticket: int) -> Optional[float]:
         """Return total closed profit + swap + commission for a position ticket, if available."""
