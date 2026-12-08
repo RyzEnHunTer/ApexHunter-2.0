@@ -225,6 +225,24 @@ class TestExecutionHardening(unittest.TestCase):
             self.assertAlmostEqual(pos["tp2_price"], 2677.20)
             bot.bridge.modify_sl_tp.assert_called_once_with(991, 2640.20, 2677.20)
 
+    def test_default_logs_dir_aligned_between_bot_reconciler_and_news_naive_dt(self):
+        from apexhunter.core.account_config import AccountConfigManager
+        from apexhunter.core.news_guardian import EconomicEvent, NewsGuardian
+        from apexhunter.core.persistence import BotPersistenceManager
+
+        pm = BotPersistenceManager()
+        rec = NightlyReconciler()
+        am = AccountConfigManager()
+        self.assertEqual(os.path.dirname(pm.state_file_path), rec.logs_dir)
+        self.assertEqual(os.path.dirname(am.config_path), rec.logs_dir)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ng = NewsGuardian(cache_dir=tmpdir, auto_fetch=False)
+            ev_t = datetime(2026, 12, 8, 13, 30, tzinfo=timezone.utc)
+            ng.events = [EconomicEvent("US CPI", "USD", ev_t, "High")]
+            upcoming = ng.get_upcoming_events(now_utc=datetime(2026, 12, 8, 13, 0), hours_ahead=1)
+            self.assertEqual(len(upcoming), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

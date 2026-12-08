@@ -172,13 +172,14 @@ class NewsGuardian:
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ApexHunter/2.0"},
             )
             try:
-                resp = urllib.request.urlopen(req, timeout=10, context=_ssl_context())
+                with urllib.request.urlopen(req, timeout=10, context=_ssl_context()) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
             except Exception as ssl_err:
                 if "cert" in str(ssl_err).lower() or "ssl" in str(ssl_err).lower():
-                    resp = urllib.request.urlopen(req, timeout=10, context=ssl._create_unverified_context())
+                    with urllib.request.urlopen(req, timeout=10, context=ssl._create_unverified_context()) as resp:
+                        raw = json.loads(resp.read().decode("utf-8"))
                 else:
                     raise
-            raw = json.loads(resp.read().decode("utf-8"))
             with open(self.cache_file, "w", encoding="utf-8") as f:
                 json.dump(raw, f, indent=2)
             self._parse_events(raw)
@@ -225,7 +226,12 @@ class NewsGuardian:
         return False, ""
 
     def get_upcoming_events(self, now_utc: Optional[datetime] = None, hours_ahead: int = 48) -> List[EconomicEvent]:
-        now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if now_utc is None:
+            now = datetime.now(timezone.utc)
+        elif now_utc.tzinfo is None:
+            now = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            now = now_utc.astimezone(timezone.utc)
         end = now + timedelta(hours=hours_ahead)
         start = now - timedelta(minutes=self.post_minutes)
         return [ev for ev in self.events if start <= ev.date_utc <= end]

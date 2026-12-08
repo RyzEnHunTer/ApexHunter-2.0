@@ -16,8 +16,18 @@ class BotPersistenceManager:
         if state_file_path:
             self.state_file_path = os.path.abspath(state_file_path)
         else:
-            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            self.state_file_path = os.path.abspath(os.path.join(base_dir, "logs", "bot_runtime_state.json"))
+            root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            self.state_file_path = os.path.abspath(os.path.join(root_dir, "logs", "bot_runtime_state.json"))
+            legacy_path = os.path.abspath(
+                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "bot_runtime_state.json")
+            )
+            if not os.path.exists(self.state_file_path) and os.path.exists(legacy_path):
+                os.makedirs(os.path.dirname(self.state_file_path), exist_ok=True)
+                try:
+                    import shutil
+                    shutil.copy2(legacy_path, self.state_file_path)
+                except OSError:
+                    pass
         os.makedirs(os.path.dirname(self.state_file_path), exist_ok=True)
 
     def load_state(self) -> Dict[str, Any]:

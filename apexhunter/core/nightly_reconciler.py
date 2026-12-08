@@ -155,9 +155,9 @@ class NightlyReconciler:
     ) -> List[LiveDealRecord]:
         if not (MT5_AVAILABLE and bridge.connected):
             return []
-        offset_h = bridge.get_effective_utc_offset()
         t0 = datetime(target_date.year, target_date.month, target_date.day, 0, 0, tzinfo=timezone.utc)
         t1 = t0 + timedelta(days=1)
+        offset_h = bridge.get_effective_utc_offset(ref_utc=t0)
         deals = mt5.history_deals_get(t0 + timedelta(hours=offset_h), t1 + timedelta(hours=offset_h))
         if not deals:
             return []
