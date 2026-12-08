@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+logs/
+*.log
+*.csv
+*.json
+!.gitignore
+.env

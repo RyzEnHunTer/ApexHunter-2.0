@@ -1,0 +1,558 @@
+"""Unified ApexHunter 2.0 Orchestrator.
+
+Runs DC Pure V2 (XAUUSD, NAS100, US30) and LK Forex Weekly-Trend (6 FX pairs)
+in parallel under a single shared Prop-Firm Risk Guardian, Forex Factory
+NewsGuardian (15m/15m embargo), DynamicSpreadGuardian, MarketAuditLogger,
+and automated 21:05 UTC NightlyReconciler.
+"""
+
+import logging
+import os
+import threading
+import time
+from datetime import date, datetime, timezone
+from typing import Any, Dict, Optional, Tuple
+
+import pandas as pd
+
+from apexhunter.config import ApexHunterConfig
+from apexhunter.core.asset_handler import AssetHandler
+from apexhunter.core.audit_logger import DailyFileLogHandler, MarketAuditLogger
+from apexhunter.core.dc_pure_v2 import DCPureSignal, DCPureV2Engine
+from apexhunter.core.dxy_engine import SyntheticDXYEngine
+from apexhunter.core.lk_forex import LKForexEngine, LKForexSignal
+from apexhunter.core.mt5_bridge import MT5Bridge
+from apexhunter.core.nightly_reconciler import NightlyReconciler
+from apexhunter.core.news_guardian import NewsGuardian
+from apexhunter.core.persistence import BotPersistenceManager
+from apexhunter.core.risk_guardian import RiskGuardian
+from apexhunter.core.spread_guardian import DynamicSpreadGuardian
+
+
+class ApexHunterBot:
+    """Unified multi-asset ApexHunter 2.0 trading engine."""
+
+    def __init__(
+        self,
+        config: Optional[ApexHunterConfig] = None,
+        paper_mode: bool = True,
+        state_file: Optional[str] = None,
+        auto_fetch_news: bool = False,
+        log_dir: Optional[str] = None,
+        logger: Optional[logging.Logger] = None,
+    ):
+        self.cfg = config or ApexHunterConfig()
+        self.paper_mode = paper_mode
+        self.logger = logger or logging.getLogger("ApexHunter2")
+
+        self.persistence = BotPersistenceManager(state_file_path=state_file, logger=self.logger)
+        resolved_log_dir = log_dir or os.path.dirname(self.persistence.state_file_path)
+        self.audit_logger = MarketAuditLogger(log_dir=resolved_log_dir)
+        if not any(isinstance(h, DailyFileLogHandler) for h in self.logger.handlers):
+            self.logger.addHandler(DailyFileLogHandler(self.audit_logger))
+
+        self.dc_engine = DCPureV2Engine(self.cfg.dc)
+        self.fx_engine = LKForexEngine(self.cfg.fx)
+        self.dxy_engine = SyntheticDXYEngine()
+        self.risk_guardian = RiskGuardian(self.cfg.risk)
+        self.asset_handler = AssetHandler(
+            canonical_targets=list(self.cfg.dc.symbols) + list(self.cfg.fx.symbols),
+            logger=self.logger,
+        )
+        self.bridge = MT5Bridge(
+            broker_utc_offset_hours=self.cfg.broker_utc_offset_hours,
+            logger=self.logger,
+        )
+        self.news_guardian = NewsGuardian(
+            cache_dir=resolved_log_dir,
+            pre_minutes=self.cfg.news.pre_minutes,
+            post_minutes=self.cfg.news.post_minutes,
+            close_lead_minutes=self.cfg.news.close_lead_minutes,
+            cache_expiry_hours=self.cfg.news.cache_expiry_hours,
+            auto_fetch=auto_fetch_news,
+            logger=self.logger,
+        )
+        self.spread_guardian = DynamicSpreadGuardian(
+            window_size=self.cfg.spread.window_size,
+            median_mult=self.cfg.spread.median_mult,
+            atr_spread_mult=self.cfg.spread.atr_spread_mult,
+            max_spread_sl_ratio=self.cfg.spread.max_spread_sl_ratio,
+        )
+        self.reconciler = NightlyReconciler(config=self.cfg, logs_dir=resolved_log_dir)
+
+        self._last_dc_bar_time: Dict[str, datetime] = {}
+        self._last_fx_bar_time: Dict[str, datetime] = {}
+        self._last_fx_entry_time: Dict[str, datetime] = {}
+        self._logged_skip_buckets: Dict[str, Tuple[datetime, str]] = {}
+        self._nightly_reconciled_date: Optional[date] = None
+
+        saved_state = self.persistence.load_state()
+        self.risk_guardian.load_from_dict(saved_state.get("daily_risk_state"))
+
+    def _log_skip_once(
+        self, now_utc: datetime, engine: str, sym: str, decision: str, reason: str, spread: Optional[float] = None
+    ) -> None:
+        bucket = now_utc.replace(minute=(now_utc.minute // 5) * 5, second=0, microsecond=0)
+        key = f"{engine}:{sym}"
+        if self._logged_skip_buckets.get(key) == (bucket, decision):
+            return
+        self._logged_skip_buckets[key] = (bucket, decision)
+        self.audit_logger.log_evaluation(
+            now_utc=now_utc, engine=engine, symbol=sym, bar_time=bucket,
+            decision=decision, reason=reason, spread=spread,
+        )
+
+    def seed_broker_spreads(self) -> None:
+        """Select active symbols in MT5 Market Watch and calibrate spreads from recent ticks."""
+        for sym, match in self.asset_handler.resolved_symbols.items():
+            if match.status == "ACTIVE" and match.broker_symbol:
+                self.bridge.ensure_symbol_selected(match.broker_symbol)
+                for bid, ask in self.bridge.fetch_recent_spreads(match.broker_symbol, count=60):
+                    self.spread_guardian.record_spread(sym, bid, ask)
+
+    def save_daily_risk_state(self) -> None:
+        state = self.persistence.load_state()
+        state["daily_risk_state"] = self.risk_guardian.to_dict()
+        self.persistence.save_state(state)
+
+    def broker_to_utc(self, dt_broker: datetime) -> datetime:
+        return self.bridge.broker_to_utc(dt_broker)
+
+    def can_open_fx_trade(self, current_fx_open_count: int) -> bool:
+        return current_fx_open_count < self.cfg.fx.max_open_trades
+
+    def has_open_position_for_symbol(self, symbol: str) -> bool:
+        state = self.persistence.load_state()
+        for pos in state.get("open_positions", {}).values():
+            if pos.get("symbol") == symbol:
+                return True
+        if not self.paper_mode:
+            match = self.asset_handler.resolved_symbols.get(symbol)
+            broker_sym = match.broker_symbol if match else symbol
+            for p in self.bridge.get_open_positions([self.cfg.dc.magic_number, self.cfg.fx.magic_number]):
+                if p.symbol in (symbol, broker_sym):
+                    return True
+        return False
+
+    def evaluate_dc_symbol(self, symbol: str, df_m5_utc: pd.DataFrame) -> Optional[DCPureSignal]:
+        if df_m5_utc is None or df_m5_utc.empty:
+            return None
+        prep = self.dc_engine.prepare_data(df_m5_utc)
+        sig = self.dc_engine.evaluate_latest_bar(symbol, prep)
+        if sig is None:
+            return None
+        if self._last_dc_bar_time.get(symbol) == sig.bar_time:
+            return None
+        self._last_dc_bar_time[symbol] = sig.bar_time
+        return sig
+
+    def evaluate_fx_symbol(
+        self, symbol: str, df_m5_utc: pd.DataFrame, live_spread: Optional[float] = None
+    ) -> Optional[LKForexSignal]:
+        if df_m5_utc is None or df_m5_utc.empty:
+            return None
+        sig = self.fx_engine.evaluate_dual_timeframe(symbol, df_m5_utc, live_spread=live_spread)
+        if sig is None:
+            return None
+        if self._last_fx_bar_time.get(symbol) == sig.bar_time:
+            return None
+        prev_entry = self._last_fx_entry_time.get(symbol)
+        if prev_entry is not None and (sig.bar_time - prev_entry).total_seconds() < 3600:
+            return None
+        self._last_fx_bar_time[symbol] = sig.bar_time
+        return sig
+
+    def _compute_recent_atr_5m(self, df: pd.DataFrame, period: int = 14) -> Optional[float]:
+        if df is None or len(df) < period + 2:
+            return None
+        cols = {c.lower(): c for c in df.columns}
+        h = df[cols["high"]].astype(float)
+        l = df[cols["low"]].astype(float)
+        c = df[cols["close"]].astype(float)
+        tr = pd.concat([(h - l), (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
+        val = float(tr.rolling(period).mean().iloc[-1])
+        return val if pd.notna(val) and val > 0 else None
+
+    def manage_position_tick(
+        self,
+        group_id: str,
+        pos_data: Dict[str, Any],
+        current_bid: float,
+        current_ask: float,
+    ) -> None:
+        direction = int(pos_data["direction"])
+        ticket = int(pos_data["ticket"])
+        strat = pos_data["strategy"]
+        check_price = current_bid if direction == 1 else current_ask
+        now_utc = datetime.now(timezone.utc)
+
+        if strat == "DC_V2":
+            if pos_data.get("be_applied"):
+                return
+            tp1 = float(pos_data["tp1_price"])
+            if (check_price >= tp1) if direction == 1 else (check_price <= tp1):
+                if self.bridge.modify_sl_tp(ticket, float(pos_data["be_lock_price"]), float(pos_data["tp2_price"])):
+                    pos_data["be_applied"] = True
+                    self.persistence.save_position(group_id, pos_data)
+                    self.audit_logger.log_evaluation(
+                        now_utc, "DC_V2", pos_data["symbol"], None, "BE_LOCKED", "TP1 1.2R hit -> SL moved to +0.4R",
+                        sl_price=float(pos_data["be_lock_price"]),
+                    )
+            return
+
+        if strat == "LK_FX":
+            vol = float(pos_data["volume"])
+            broker_sym = pos_data["broker_symbol"]
+            if not pos_data.get("tp1_hit"):
+                tp1 = float(pos_data["tp1_price"])
+                if (check_price >= tp1) if direction == 1 else (check_price <= tp1):
+                    close_vol = round(vol * self.cfg.fx.tiers[0][1], 2)
+                    if close_vol >= 0.01:
+                        self.bridge.close_position_partial(ticket, broker_sym, close_vol)
+                    self.bridge.modify_sl_tp(ticket, float(pos_data["be_lock_price"]), float(pos_data["tp3_price"]))
+                    pos_data["tp1_hit"] = True
+                    self.persistence.save_position(group_id, pos_data)
+                    self.audit_logger.log_evaluation(
+                        now_utc, "LK_FX", pos_data["symbol"], None, "TP1_PARTIAL", "TP1 2.5R partial + BE +0.5R",
+                        sl_price=float(pos_data["be_lock_price"]),
+                    )
+            elif not pos_data.get("tp2_hit"):
+                tp2 = float(pos_data["tp2_price"])
+                if (check_price >= tp2) if direction == 1 else (check_price <= tp2):
+                    close_vol = round(vol * self.cfg.fx.tiers[1][1], 2)
+                    if close_vol >= 0.01:
+                        self.bridge.close_position_partial(ticket, broker_sym, close_vol)
+                    pos_data["tp2_hit"] = True
+                    self.persistence.save_position(group_id, pos_data)
+                    self.audit_logger.log_evaluation(
+                        now_utc, "LK_FX", pos_data["symbol"], None, "TP2_PARTIAL", "TP2 4.5R partial closed",
+                    )
+
+    def _close_and_record(self, gid: str, pos: Dict[str, Any], reason: str) -> None:
+        ticket = int(pos["ticket"])
+        self.logger.warning("[%s] Closing %s (#%s)", reason, pos["symbol"], ticket)
+        self.bridge.close_position_partial(ticket, pos["broker_symbol"], float(pos["volume"]))
+        closed_pnl = self.bridge.get_ticket_closed_pnl(ticket)
+        if closed_pnl is not None:
+            self.risk_guardian.record_trade_result(pos["symbol"], is_loss=(closed_pnl < 0))
+            self.save_daily_risk_state()
+        self.audit_logger.log_evaluation(
+            datetime.now(timezone.utc), pos["strategy"], pos["symbol"], None, "FORCE_CLOSED", reason,
+        )
+        self.persistence.remove_position(gid)
+
+    def _manage_active_positions(self, now_utc: datetime, acct: Optional[Dict[str, float]] = None) -> None:
+        state = self.persistence.load_state()
+        open_positions = state.get("open_positions", {})
+        if not open_positions:
+            return
+
+        acct = acct or self.bridge.get_account_summary()
+        cb_ok, cb_reason = self.risk_guardian.is_trading_allowed(acct["balance"], acct["equity"])
+        live_tickets = {p.ticket for p in self.bridge.get_open_positions()} if not self.paper_mode else set()
+        eod_now = (
+            now_utc.hour > self.cfg.dc.eod_flatten_utc_hour
+            or (now_utc.hour == self.cfg.dc.eod_flatten_utc_hour and now_utc.minute >= self.cfg.dc.eod_flatten_utc_minute)
+        )
+
+        for gid, pos in list(open_positions.items()):
+            ticket = int(pos["ticket"])
+            if not self.paper_mode and ticket not in live_tickets:
+                closed_pnl = self.bridge.get_ticket_closed_pnl(ticket)
+                if closed_pnl is not None:
+                    self.risk_guardian.record_trade_result(pos["symbol"], is_loss=(closed_pnl < 0))
+                    self.save_daily_risk_state()
+                self.persistence.remove_position(gid)
+                continue
+
+            if not self.paper_mode:
+                if not cb_ok:
+                    self._close_and_record(gid, pos, f"EMERGENCY_CB: {cb_reason}")
+                    self.save_daily_risk_state()
+                    continue
+                if self.cfg.news.enabled and self.cfg.news.close_before_news:
+                    close_news, news_desc = self.news_guardian.should_close_before_news(pos["symbol"], now_utc)
+                    if close_news:
+                        self._close_and_record(gid, pos, news_desc)
+                        continue
+                if pos["strategy"] == "DC_V2" and eod_now:
+                    self._close_and_record(gid, pos, "DC_EOD_FLATTEN")
+                    continue
+
+            tick = self.bridge.get_symbol_tick(pos["broker_symbol"])
+            if tick is not None:
+                self.manage_position_tick(gid, pos, tick[0], tick[1])
+
+    def _passes_spread_shield(
+        self, now_utc: datetime, engine: str, symbol: str, broker_sym: str, sl_distance: float, df: pd.DataFrame
+    ) -> Optional[Tuple[float, float]]:
+        tick = self.bridge.get_symbol_tick(broker_sym)
+        if tick is None:
+            return None
+        bid, ask = tick
+        spr = self.spread_guardian.record_spread(symbol, bid, ask)
+        if not self.cfg.spread.enabled:
+            return bid, ask
+        atr_5m = self._compute_recent_atr_5m(df)
+        specs = self.bridge.get_symbol_specs(broker_sym)
+        pt = specs["point"] if specs else None
+        ok, reason = self.spread_guardian.is_spread_acceptable(
+            symbol, bid=bid, ask=ask, sl_distance=sl_distance, atr_5m=atr_5m, point_size=pt,
+        )
+        if not ok:
+            self.logger.info("[SPREAD_SHIELD] %s", reason)
+            self._log_skip_once(now_utc, engine, symbol, "SKIPPED_SPREAD_SHIELD", reason, spread=spr)
+            return None
+        return bid, ask
+
+    def _execute_dc_signal(
+        self, now_utc: datetime, sig: DCPureSignal, broker_sym: str, acct: Dict[str, float], df: pd.DataFrame
+    ) -> None:
+        if self.paper_mode:
+            self.audit_logger.log_evaluation(
+                now_utc, "DC_V2", sig.symbol, sig.bar_time, "PAPER_SIGNAL", sig.reason, entry_price=sig.close_price,
+            )
+            return
+        quote = self._passes_spread_shield(now_utc, "DC_V2", sig.symbol, broker_sym, sig.sl_distance, df)
+        specs = self.bridge.get_symbol_specs(broker_sym)
+        if quote is None or specs is None:
+            return
+        bid, ask = quote
+        spread = max(0.0, ask - bid)
+        entry = ask if sig.direction == 1 else bid
+        sl = entry - sig.sl_distance if sig.direction == 1 else entry + sig.sl_distance
+        tp1 = entry + sig.tp1_distance if sig.direction == 1 else entry - sig.tp1_distance
+        tp2 = entry + sig.tp2_distance if sig.direction == 1 else entry - sig.tp2_distance
+        be_lock = entry + sig.be_lock_distance + spread if sig.direction == 1 else entry - sig.be_lock_distance - spread
+
+        risk_usd = self.risk_guardian.calculate_fitted_risk_usd(acct["balance"], acct["equity"])
+        if risk_usd <= 0:
+            self._log_skip_once(now_utc, "DC_V2", sig.symbol, "SKIPPED_RISK_CB", "Fitted risk USD <= 0", spread=spread)
+            return
+        lots = self.risk_guardian.calculate_lot_size(
+            entry, sl, specs["tick_size"], specs["tick_value"],
+            specs["volume_min"], specs["volume_step"], specs["volume_max"], risk_usd,
+        )
+        ticket = self.bridge.place_market_order(
+            broker_sym, sig.direction, lots, sl, tp2, self.cfg.dc.magic_number, "AH2_DC_V2",
+        )
+        if ticket:
+            self.audit_logger.log_evaluation(
+                now_utc, "DC_V2", sig.symbol, sig.bar_time, "EXECUTED", f"Ticket #{ticket} lots={lots}",
+                entry_price=entry, sl_price=sl, tp_price=tp2, spread=spread,
+            )
+            self.persistence.save_position(f"DC_{ticket}", {
+                "strategy": "DC_V2", "symbol": sig.symbol, "broker_symbol": broker_sym,
+                "ticket": ticket, "direction": sig.direction, "volume": lots,
+                "entry_price": entry, "sl_price": sl, "tp1_price": tp1,
+                "be_lock_price": be_lock, "tp2_price": tp2, "be_applied": False,
+            })
+
+    def _execute_fx_signal(
+        self, now_utc: datetime, sig: LKForexSignal, broker_sym: str, acct: Dict[str, float], df: pd.DataFrame
+    ) -> None:
+        if self.paper_mode:
+            self.audit_logger.log_evaluation(
+                now_utc, "LK_FX", sig.symbol, sig.bar_time, "PAPER_SIGNAL", sig.reason, entry_price=sig.entry_price,
+            )
+            return
+        quote = self._passes_spread_shield(now_utc, "LK_FX", sig.symbol, broker_sym, sig.risk_distance, df)
+        specs = self.bridge.get_symbol_specs(broker_sym)
+        if quote is None or specs is None:
+            return
+        spread = max(0.0, quote[1] - quote[0])
+        risk_usd = self.risk_guardian.calculate_fitted_risk_usd(acct["balance"], acct["equity"])
+        if risk_usd <= 0:
+            self._log_skip_once(now_utc, "LK_FX", sig.symbol, "SKIPPED_RISK_CB", "Fitted risk USD <= 0", spread=spread)
+            return
+        lots = self.risk_guardian.calculate_lot_size(
+            sig.entry_price, sig.sl_price, specs["tick_size"], specs["tick_value"],
+            specs["volume_min"], specs["volume_step"], specs["volume_max"], risk_usd,
+        )
+        ticket = self.bridge.place_market_order(
+            broker_sym, sig.direction, lots, sig.sl_price, sig.tp3_price, self.cfg.fx.magic_number, "AH2_LK_FX",
+        )
+        if ticket:
+            self._last_fx_entry_time[sig.symbol] = sig.bar_time
+            self.audit_logger.log_evaluation(
+                now_utc, "LK_FX", sig.symbol, sig.bar_time, "EXECUTED", f"Ticket #{ticket} lots={lots}",
+                entry_price=sig.entry_price, sl_price=sig.sl_price, tp_price=sig.tp3_price, spread=spread,
+            )
+            self.persistence.save_position(f"FX_{ticket}", {
+                "strategy": "LK_FX", "symbol": sig.symbol, "broker_symbol": broker_sym,
+                "ticket": ticket, "direction": sig.direction, "volume": lots,
+                "entry_price": sig.entry_price, "sl_price": sig.sl_price,
+                "tp1_price": sig.tp1_price, "tp2_price": sig.tp2_price,
+                "tp3_price": sig.tp3_price, "be_lock_price": sig.be_lock_price,
+                "tp1_hit": False, "tp2_hit": False,
+            })
+
+    def _run_nightly_audit_async(self, audit_date: date) -> None:
+        def _worker() -> None:
+            try:
+                report = self.reconciler.run_for_date(audit_date, self.bridge, self.asset_handler)
+                self.logger.info(
+                    "[NIGHTLY_RECON] %s -> status=%s matched=%s missed_bugs=%s phantom_bugs=%s errors=%s",
+                    audit_date.isoformat(),
+                    report["status"],
+                    report["counts"]["matched"],
+                    report["counts"]["missed_bugs"],
+                    report["counts"]["phantom_bugs"],
+                    report["counts"]["runtime_errors"],
+                )
+            except Exception as exc:
+                self.logger.error("[NIGHTLY_RECON] Failed for %s: %s", audit_date.isoformat(), exc)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def step_once(self, now_utc: Optional[datetime] = None) -> Dict[str, int]:
+        """Execute one polling cycle across DC Pure V2 and LK Forex."""
+        now_utc = now_utc or datetime.now(timezone.utc)
+        if self.cfg.news.enabled:
+            self.news_guardian.refresh_calendar(force=False)
+
+        acct = self.bridge.get_account_summary()
+        if self.risk_guardian.reset_daily_if_new_day(now_utc, acct["balance"], acct["equity"]):
+            self.save_daily_risk_state()
+
+        self._manage_active_positions(now_utc, acct=acct)
+
+        # Trigger automatic Nightly Reconciliation after market close (21:05 UTC Mon-Fri)
+        if (
+            not self.paper_mode
+            and now_utc.weekday() < 5
+            and now_utc.hour == 21
+            and now_utc.minute >= 5
+            and self._nightly_reconciled_date != now_utc.date()
+        ):
+            self._nightly_reconciled_date = now_utc.date()
+            self._run_nightly_audit_async(now_utc.date())
+
+        dc_signals = 0
+        fx_signals = 0
+
+        for sym in self.cfg.dc.symbols:
+            match = self.asset_handler.resolved_symbols.get(sym)
+            if not match or match.status != "ACTIVE" or not match.broker_symbol:
+                continue
+            q = self.bridge.get_symbol_tick(match.broker_symbol)
+            live_spr = self.spread_guardian.record_spread(sym, q[0], q[1]) if q is not None else None
+
+            allowed, cb_reason = self.risk_guardian.is_symbol_trading_allowed(sym, acct["balance"], acct["equity"])
+            if not allowed:
+                self._log_skip_once(now_utc, "DC_V2", sym, "SKIPPED_RISK_CB", cb_reason, spread=live_spr)
+                continue
+            if self.cfg.news.enabled:
+                embargo, n_reason = self.news_guardian.is_news_embargo(sym, now_utc)
+                if embargo:
+                    self._log_skip_once(now_utc, "DC_V2", sym, "SKIPPED_NEWS_EMBARGO", n_reason, spread=live_spr)
+                    continue
+            df = self.bridge.fetch_m5_closed_bars(match.broker_symbol, count=1500)
+            sig = self.evaluate_dc_symbol(sym, df)
+            if sig is not None:
+                if self.has_open_position_for_symbol(sym):
+                    self._log_skip_once(now_utc, "DC_V2", sym, "SKIPPED_DUPLICATE_POS", "Position already open", spread=live_spr)
+                    continue
+                dc_signals += 1
+                self.logger.info("[DC_V2] %s", sig)
+                self._execute_dc_signal(now_utc, sig, match.broker_symbol, acct, df)
+                acct = self.bridge.get_account_summary()
+
+        open_fx = len(self.bridge.get_open_positions([self.cfg.fx.magic_number]))
+        for sym in self.cfg.fx.symbols:
+            if not self.can_open_fx_trade(open_fx):
+                self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_MAX_FX_OPEN", f"open_fx={open_fx}")
+                break
+            match = self.asset_handler.resolved_symbols.get(sym)
+            if not match or match.status != "ACTIVE" or not match.broker_symbol:
+                continue
+            q = self.bridge.get_symbol_tick(match.broker_symbol)
+            live_spr = self.spread_guardian.record_spread(sym, q[0], q[1]) if q is not None else None
+
+            allowed, cb_reason = self.risk_guardian.is_symbol_trading_allowed(sym, acct["balance"], acct["equity"])
+            if not allowed:
+                self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_RISK_CB", cb_reason, spread=live_spr)
+                continue
+            if self.cfg.news.enabled:
+                embargo, n_reason = self.news_guardian.is_news_embargo(sym, now_utc)
+                if embargo:
+                    self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_NEWS_EMBARGO", n_reason, spread=live_spr)
+                    continue
+            df = self.bridge.fetch_m5_closed_bars(match.broker_symbol, count=7500)
+            sig = self.evaluate_fx_symbol(sym, df, live_spread=live_spr)
+            if sig is not None:
+                if self.has_open_position_for_symbol(sym):
+                    self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_DUPLICATE_POS", "Position already open", spread=live_spr)
+                    continue
+                fx_signals += 1
+                open_fx += 1
+                self.logger.info("[LK_FX] %s", sig)
+                self._execute_fx_signal(now_utc, sig, match.broker_symbol, acct, df)
+                acct = self.bridge.get_account_summary()
+
+        return {"dc_signals": dc_signals, "fx_signals": fx_signals}
+
+    def run_forever(self, account: Optional[int] = None) -> None:
+        try:
+            import ctypes
+            if hasattr(ctypes, "windll"):
+                handle = ctypes.windll.kernel32.GetCurrentProcess()
+                ctypes.windll.kernel32.SetPriorityClass(handle, 0x00000080)  # HIGH_PRIORITY_CLASS
+        except Exception:
+            pass
+
+        if self.cfg.news.enabled:
+            self.news_guardian.refresh_calendar(force=False)
+
+        if not self.paper_mode:
+            if not self.bridge.connect(account=account):
+                raise RuntimeError("Failed to connect to MetaTrader 5.")
+            self.asset_handler.resolve_from_list(self.bridge.list_symbol_names())
+            self.seed_broker_spreads()
+        else:
+            self.asset_handler.resolve_from_list(
+                list(self.cfg.dc.symbols) + list(self.cfg.fx.symbols)
+            )
+
+        self.logger.info(
+            "ApexHunter 2.0 started (mode=%s, server_offset=+%dh).",
+            "PAPER" if self.paper_mode else "LIVE",
+            self.bridge.get_effective_utc_offset(),
+        )
+        from rich.console import Console
+        from rich.live import Live
+        from apexhunter.cli import build_live_status_line
+
+        con = Console()
+        tick_idx = 0
+        all_syms = list(self.cfg.dc.symbols) + list(self.cfg.fx.symbols)
+        with Live(console=con, refresh_per_second=4, transient=False) as live:
+            try:
+                while True:
+                    now_utc = datetime.now(timezone.utc)
+                    try:
+                        self.step_once(now_utc=now_utc)
+                        acct = self.bridge.get_account_summary()
+                        xau_sym = self.asset_handler.resolved_symbols.get("XAUUSD")
+                        nas_sym = self.asset_handler.resolved_symbols.get("NAS100")
+                        xau_q = self.bridge.get_symbol_tick(xau_sym.broker_symbol) if (xau_sym and xau_sym.broker_symbol) else None
+                        nas_q = self.bridge.get_symbol_tick(nas_sym.broker_symbol) if (nas_sym and nas_sym.broker_symbol) else None
+                        state = self.persistence.load_state()
+                        pos_labels = [
+                            f"{p.get('symbol', '?')} {'BUY' if p.get('direction') == 1 else 'SELL'}"
+                            for p in state.get("open_positions", {}).values()
+                        ]
+                        news_badge = self.news_guardian.get_active_shield_summary(all_syms, now_utc) if self.cfg.news.enabled else None
+                        live.update(build_live_status_line(
+                            tick_idx=tick_idx, paper_mode=self.paper_mode, now_utc=now_utc,
+                            equity=acct["equity"], xau_quote=xau_q, nas_quote=nas_q,
+                            open_pos_labels=pos_labels, news_badge=news_badge,
+                        ))
+                    except Exception as exc:
+                        self.logger.error("Polling cycle error: %s", exc)
+                    tick_idx += 1
+                    time.sleep(self.cfg.poll_interval_sec)
+            except KeyboardInterrupt:
+                self.logger.info("Shutdown requested by user.")
+            finally:
+                self.bridge.shutdown()
