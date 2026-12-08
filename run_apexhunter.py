@@ -4,6 +4,7 @@ import argparse
 from datetime import date, datetime, timezone
 import logging
 import sys
+from typing import Optional
 
 from apexhunter.bot import ApexHunterBot
 from apexhunter.cli import show_interactive_menu
@@ -31,7 +32,7 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _run_cli_reconcile(date_arg: str, account: int | None, utc_offset: int | None) -> None:
+def _run_cli_reconcile(date_arg: str, account: Optional[int], utc_offset: Optional[int]) -> None:
     target = datetime.now(timezone.utc).date() if date_arg == "TODAY" else date.fromisoformat(date_arg)
     cfg = ApexHunterConfig(broker_utc_offset_hours=utc_offset)
     bridge = MT5Bridge(broker_utc_offset_hours=utc_offset)
