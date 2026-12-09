@@ -243,6 +243,81 @@ class TestExecutionHardening(unittest.TestCase):
             upcoming = ng.get_upcoming_events(now_utc=datetime(2026, 12, 8, 13, 0), hours_ahead=1)
             self.assertEqual(len(upcoming), 1)
 
+    def test_resample_m15_excludes_incomplete_trailing_bar_and_dual_tf_waits_for_close(self):
+        from unittest.mock import patch
+        from apexhunter.core.lk_forex import LKForexEngine
+
+        eng = LKForexEngine()
+        # 12 bars (07:00..07:55) -> 4 complete M15 bars
+        df12 = _dummy_m5_df(bars=12)
+        self.assertEqual(len(LKForexEngine.resample_m15(df12)), 4)
+
+        # 13 bars (07:00..08:00) & 14 bars (07:00..08:05) -> 08:00 M15 is incomplete -> still 4
+        df13 = _dummy_m5_df(bars=13)
+        df14 = _dummy_m5_df(bars=14)
+        self.assertEqual(len(LKForexEngine.resample_m15(df13)), 4)
+        self.assertEqual(len(LKForexEngine.resample_m15(df14)), 4)
+
+        # 15 bars (07:00..08:10) -> 08:00..08:15 completed -> 5 M15 bars
+        df15 = _dummy_m5_df(bars=15)
+        self.assertEqual(len(LKForexEngine.resample_m15(df15)), 5)
+
+        # Dual-TF must NOT evaluate M15 when latest closed M5 bar is :00 or :05 (incomplete M15)
+        df100 = _dummy_m5_df(bars=97)  # 00:00..08:00 -> ends at :00 (incomplete M15)
+        with patch.object(eng, "evaluate_latest_bar", return_value=None) as spy_eval:
+            eng.evaluate_dual_timeframe("USDCAD", df100)
+            self.assertEqual(spy_eval.call_count, 1)  # M5 only, M15 skipped
+
+        df99 = _dummy_m5_df(bars=99)  # 00:00..08:10 -> ends at :10 (completes 08:00 M15)
+        with patch.object(eng, "evaluate_latest_bar", return_value=None) as spy_eval:
+            eng.evaluate_dual_timeframe("USDCAD", df99)
+            self.assertEqual(spy_eval.call_count, 2)  # Both M5 and completed M15 evaluated
+
+    def test_spread_guardian_respects_broker_fx_baseline_while_blocking_spikes(self):
+        from apexhunter.core.spread_guardian import DynamicSpreadGuardian
+
+        sg = DynamicSpreadGuardian()
+        for _ in range(25):
+            sg.record_spread("USDJPY", bid=160.700, ask=160.725)
+            sg.record_spread("GBPUSD", bid=1.29850, ask=1.29866)
+
+        # Normal broker spreads from VPS Dec 8 must PASS despite tight 5M ATR
+        ok_jpy, _ = sg.is_spread_acceptable(
+            "USDJPY", bid=160.700, ask=160.726, sl_distance=0.160, atr_5m=0.040, point_size=0.001,
+        )
+        ok_gbp, _ = sg.is_spread_acceptable(
+            "GBPUSD", bid=1.29850, ask=1.29867, sl_distance=0.00205, atr_5m=0.00048, point_size=0.00001,
+        )
+        self.assertTrue(ok_jpy)
+        self.assertTrue(ok_gbp)
+
+        # Genuine spread spikes (>2.5x median) or tight SL ratio (>30% SL) must still BLOCK
+        spike_jpy, _ = sg.is_spread_acceptable(
+            "USDJPY", bid=160.700, ask=160.765, sl_distance=0.400, atr_5m=0.040, point_size=0.001,
+        )
+        tight_sl_jpy, _ = sg.is_spread_acceptable(
+            "USDJPY", bid=160.700, ask=160.726, sl_distance=0.050, atr_5m=0.040, point_size=0.001,
+        )
+        self.assertFalse(spike_jpy)
+        self.assertFalse(tight_sl_jpy)
+
+    def test_log_skip_once_preserves_explicit_bar_time(self):
+        import csv
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "state.json")
+            log_dir = os.path.join(tmpdir, "logs")
+            bot = ApexHunterBot(config=ApexHunterConfig(), paper_mode=True, state_file=state_path, log_dir=log_dir)
+            sig_bar = datetime(2026, 12, 8, 16, 40, tzinfo=timezone.utc)
+            now_utc = datetime(2026, 12, 8, 16, 45, 4, tzinfo=timezone.utc)
+            bot._log_skip_once(now_utc, "LK_FX", "USDJPY", "SKIPPED_SPREAD_SHIELD", "Test", bar_time=sig_bar)
+
+            csv_path = os.path.join(log_dir, "market_calculations_20261208.csv")
+            with open(csv_path, "r", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["bar_time_utc"], sig_bar.isoformat())
+
 
 if __name__ == "__main__":
     unittest.main()

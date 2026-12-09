@@ -227,8 +227,15 @@ class LKForexEngine:
     def resample_m15(cls, df_raw: pd.DataFrame) -> pd.DataFrame:
         """Resample closed M5 bars into completed M15 OHLC bars in US/Eastern."""
         df_ny = cls._to_eastern(df_raw)
+        if df_ny.empty:
+            return pd.DataFrame(columns=["Open", "High", "Low", "Close"])
+        last_m5_close = df_ny.index[-1].tz_convert("UTC") + pd.Timedelta(minutes=5)
         agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
-        return df_ny.resample("15min").agg(agg).dropna()
+        m15 = df_ny.resample("15min").agg(agg).dropna()
+        if m15.empty:
+            return m15
+        m15_closes = m15.index.tz_convert("UTC") + pd.Timedelta(minutes=15)
+        return m15[m15_closes <= last_m5_close]
 
     def evaluate_dual_timeframe(
         self,
@@ -246,6 +253,12 @@ class LKForexEngine:
         if len(df_m5_raw) < 90:
             return None
         df_m15 = self.resample_m15(df_m5_raw)
+        if df_m15.empty:
+            return None
+        last_m5_close = self._to_eastern(df_m5_raw.iloc[-1:]).index[0].tz_convert("UTC") + pd.Timedelta(minutes=5)
+        last_m15_close = df_m15.index[-1].tz_convert("UTC") + pd.Timedelta(minutes=15)
+        if last_m15_close != last_m5_close:
+            return None
         return self.evaluate_latest_bar(
             symbol, df_m15, lookback_bars=48,
             fvg_window_sec=10800, live_spread=live_spread,

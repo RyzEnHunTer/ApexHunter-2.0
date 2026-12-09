@@ -287,15 +287,23 @@ class ApexHunterBot:
                 )
 
     def _log_skip_once(
-        self, now_utc: datetime, engine: str, sym: str, decision: str, reason: str, spread: Optional[float] = None
+        self,
+        now_utc: datetime,
+        engine: str,
+        sym: str,
+        decision: str,
+        reason: str,
+        spread: Optional[float] = None,
+        bar_time: Optional[datetime] = None,
     ) -> None:
         bucket = now_utc.replace(minute=(now_utc.minute // 5) * 5, second=0, microsecond=0)
+        log_bar = bar_time if bar_time is not None else bucket
         key = f"{engine}:{sym}"
-        if self._logged_skip_buckets.get(key) == (bucket, decision):
+        if self._logged_skip_buckets.get(key) == (log_bar, decision):
             return
-        self._logged_skip_buckets[key] = (bucket, decision)
+        self._logged_skip_buckets[key] = (log_bar, decision)
         self.audit_logger.log_evaluation(
-            now_utc=now_utc, engine=engine, symbol=sym, bar_time=bucket,
+            now_utc=now_utc, engine=engine, symbol=sym, bar_time=log_bar,
             decision=decision, reason=reason, spread=spread,
         )
 
@@ -609,7 +617,14 @@ class ApexHunterBot:
                 self.manage_position_tick(gid, pos, tick[0], tick[1])
 
     def _passes_spread_shield(
-        self, now_utc: datetime, engine: str, symbol: str, broker_sym: str, sl_distance: float, df: pd.DataFrame
+        self,
+        now_utc: datetime,
+        engine: str,
+        symbol: str,
+        broker_sym: str,
+        sl_distance: float,
+        df: pd.DataFrame,
+        bar_time: Optional[datetime] = None,
     ) -> Optional[Tuple[float, float]]:
         tick = self.bridge.get_symbol_tick(broker_sym)
         if tick is None:
@@ -626,12 +641,19 @@ class ApexHunterBot:
         )
         if not ok:
             self.logger.info("[SPREAD_SHIELD] %s", reason)
-            self._log_skip_once(now_utc, engine, symbol, "SKIPPED_SPREAD_SHIELD", reason, spread=spr)
+            self._log_skip_once(now_utc, engine, symbol, "SKIPPED_SPREAD_SHIELD", reason, spread=spr, bar_time=bar_time)
             return None
         return bid, ask
 
     def _size_with_regime(
-        self, now_utc: datetime, engine: str, sym: str, df: pd.DataFrame, acct: Dict[str, float], spread: float
+        self,
+        now_utc: datetime,
+        engine: str,
+        sym: str,
+        df: pd.DataFrame,
+        acct: Dict[str, float],
+        spread: float,
+        bar_time: Optional[datetime] = None,
     ) -> Optional[Tuple[float, float]]:
         assess = self.regime_guardian.evaluate(
             df,
@@ -648,14 +670,14 @@ class ApexHunterBot:
             self._last_notified_regime_state = assess.state
 
         if assess.risk_multiplier <= 0.0:
-            self._log_skip_once(now_utc, engine, sym, "SKIPPED_REGIME_HALT", assess.reason, spread=spread)
+            self._log_skip_once(now_utc, engine, sym, "SKIPPED_REGIME_HALT", assess.reason, spread=spread, bar_time=bar_time)
             return None
 
         risk_usd = self.risk_guardian.calculate_fitted_risk_usd(
             acct["balance"], acct["equity"], regime_mult=assess.risk_multiplier,
         )
         if risk_usd <= 0:
-            self._log_skip_once(now_utc, engine, sym, "SKIPPED_RISK_CB", "Fitted risk USD <= 0", spread=spread)
+            self._log_skip_once(now_utc, engine, sym, "SKIPPED_RISK_CB", "Fitted risk USD <= 0", spread=spread, bar_time=bar_time)
             return None
         return risk_usd, assess.risk_multiplier
 
@@ -667,7 +689,7 @@ class ApexHunterBot:
                 now_utc, "DC_V2", sig.symbol, sig.bar_time, "PAPER_SIGNAL", sig.reason, entry_price=sig.close_price,
             )
             return
-        quote = self._passes_spread_shield(now_utc, "DC_V2", sig.symbol, broker_sym, sig.sl_distance, df)
+        quote = self._passes_spread_shield(now_utc, "DC_V2", sig.symbol, broker_sym, sig.sl_distance, df, bar_time=sig.bar_time)
         specs = self.bridge.get_symbol_specs(broker_sym)
         if quote is None or specs is None:
             return
@@ -679,7 +701,7 @@ class ApexHunterBot:
         tp2 = entry + sig.tp2_distance if sig.direction == 1 else entry - sig.tp2_distance
         be_lock = entry + sig.be_lock_distance + spread if sig.direction == 1 else entry - sig.be_lock_distance - spread
 
-        sized = self._size_with_regime(now_utc, "DC_V2", sig.symbol, df, acct, spread)
+        sized = self._size_with_regime(now_utc, "DC_V2", sig.symbol, df, acct, spread, bar_time=sig.bar_time)
         if sized is None:
             return
         risk_usd, reg_mult = sized
@@ -719,20 +741,20 @@ class ApexHunterBot:
 
     def _execute_fx_signal(
         self, now_utc: datetime, sig: LKForexSignal, broker_sym: str, acct: Dict[str, float], df: pd.DataFrame
-    ) -> None:
+    ) -> bool:
         if self.paper_mode:
             self.audit_logger.log_evaluation(
                 now_utc, "LK_FX", sig.symbol, sig.bar_time, "PAPER_SIGNAL", sig.reason, entry_price=sig.entry_price,
             )
-            return
-        quote = self._passes_spread_shield(now_utc, "LK_FX", sig.symbol, broker_sym, sig.risk_distance, df)
+            return True
+        quote = self._passes_spread_shield(now_utc, "LK_FX", sig.symbol, broker_sym, sig.risk_distance, df, bar_time=sig.bar_time)
         specs = self.bridge.get_symbol_specs(broker_sym)
         if quote is None or specs is None:
-            return
+            return False
         spread = max(0.0, quote[1] - quote[0])
-        sized = self._size_with_regime(now_utc, "LK_FX", sig.symbol, df, acct, spread)
+        sized = self._size_with_regime(now_utc, "LK_FX", sig.symbol, df, acct, spread, bar_time=sig.bar_time)
         if sized is None:
-            return
+            return False
         risk_usd, reg_mult = sized
         lots = self.risk_guardian.calculate_lot_size(
             sig.entry_price, sig.sl_price, specs["tick_size"], specs["tick_value"],
@@ -785,6 +807,8 @@ class ApexHunterBot:
                 total_filled, sig.entry_price, sig.sl_price, sig.tp3_price, risk_usd,
                 self.cfg.risk.normal_risk_pct * 100.0 * reg_mult, opened_tickets[0], spread=spread,
             )
+            return True
+        return False
 
     def _run_nightly_audit_async(self, audit_date: date) -> None:
         def _worker() -> None:
@@ -820,6 +844,7 @@ class ApexHunterBot:
 
     def step_once(self, now_utc: Optional[datetime] = None) -> Dict[str, int]:
         """Execute one polling cycle across DC Pure V2 and LK Forex."""
+        fixed_now = now_utc is not None
         now_utc = now_utc or datetime.now(timezone.utc)
         if self.cfg.news.enabled:
             self.news_guardian.refresh_calendar(force=False)
@@ -856,33 +881,36 @@ class ApexHunterBot:
             match = self.asset_handler.resolved_symbols.get(sym)
             if not match or match.status != "ACTIVE" or not match.broker_symbol:
                 continue
+            sym_now = now_utc if fixed_now else datetime.now(timezone.utc)
             q = self.bridge.get_symbol_tick(match.broker_symbol)
             live_spr = self.spread_guardian.record_spread(sym, q[0], q[1]) if q is not None else None
 
             allowed, cb_reason = self.risk_guardian.is_symbol_trading_allowed(sym, acct["balance"], acct["equity"])
             if not allowed:
-                self._log_skip_once(now_utc, "DC_V2", sym, "SKIPPED_RISK_CB", cb_reason, spread=live_spr)
+                self._log_skip_once(sym_now, "DC_V2", sym, "SKIPPED_RISK_CB", cb_reason, spread=live_spr)
                 continue
             if self.cfg.news.enabled:
-                embargo, n_reason = self.news_guardian.is_news_embargo(sym, now_utc)
+                embargo, n_reason = self.news_guardian.is_news_embargo(sym, sym_now)
                 if embargo:
-                    self._log_skip_once(now_utc, "DC_V2", sym, "SKIPPED_NEWS_EMBARGO", n_reason, spread=live_spr)
+                    self._log_skip_once(sym_now, "DC_V2", sym, "SKIPPED_NEWS_EMBARGO", n_reason, spread=live_spr)
                     continue
             df = self.bridge.fetch_m5_closed_bars(match.broker_symbol, count=1500)
             sig = self.evaluate_dc_symbol(sym, df)
             if sig is not None:
+                exec_now = now_utc if fixed_now else datetime.now(timezone.utc)
                 if self.has_open_position_for_symbol(sym):
-                    self._log_skip_once(now_utc, "DC_V2", sym, "SKIPPED_DUPLICATE_POS", "Position already open", spread=live_spr)
+                    self._log_skip_once(exec_now, "DC_V2", sym, "SKIPPED_DUPLICATE_POS", "Position already open", spread=live_spr, bar_time=sig.bar_time)
                     continue
                 dc_signals += 1
                 self.logger.info("[DC_V2] %s", sig)
-                self._execute_dc_signal(now_utc, sig, match.broker_symbol, acct, df)
+                self._execute_dc_signal(exec_now, sig, match.broker_symbol, acct, df)
                 acct = self.bridge.get_account_summary()
 
         open_fx = self._count_open_fx_groups()
         for sym in self.cfg.fx.symbols:
+            sym_now = now_utc if fixed_now else datetime.now(timezone.utc)
             if not self.can_open_fx_trade(open_fx):
-                self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_MAX_FX_OPEN", f"open_fx={open_fx}")
+                self._log_skip_once(sym_now, "LK_FX", sym, "SKIPPED_MAX_FX_OPEN", f"open_fx={open_fx}")
                 break
             match = self.asset_handler.resolved_symbols.get(sym)
             if not match or match.status != "ACTIVE" or not match.broker_symbol:
@@ -892,23 +920,24 @@ class ApexHunterBot:
 
             allowed, cb_reason = self.risk_guardian.is_symbol_trading_allowed(sym, acct["balance"], acct["equity"])
             if not allowed:
-                self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_RISK_CB", cb_reason, spread=live_spr)
+                self._log_skip_once(sym_now, "LK_FX", sym, "SKIPPED_RISK_CB", cb_reason, spread=live_spr)
                 continue
             if self.cfg.news.enabled:
-                embargo, n_reason = self.news_guardian.is_news_embargo(sym, now_utc)
+                embargo, n_reason = self.news_guardian.is_news_embargo(sym, sym_now)
                 if embargo:
-                    self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_NEWS_EMBARGO", n_reason, spread=live_spr)
+                    self._log_skip_once(sym_now, "LK_FX", sym, "SKIPPED_NEWS_EMBARGO", n_reason, spread=live_spr)
                     continue
             df = self.bridge.fetch_m5_closed_bars(match.broker_symbol, count=7500)
             sig = self.evaluate_fx_symbol(sym, df, live_spread=live_spr)
             if sig is not None:
+                exec_now = now_utc if fixed_now else datetime.now(timezone.utc)
                 if self.has_open_position_for_symbol(sym):
-                    self._log_skip_once(now_utc, "LK_FX", sym, "SKIPPED_DUPLICATE_POS", "Position already open", spread=live_spr)
+                    self._log_skip_once(exec_now, "LK_FX", sym, "SKIPPED_DUPLICATE_POS", "Position already open", spread=live_spr, bar_time=sig.bar_time)
                     continue
                 fx_signals += 1
-                open_fx += 1
                 self.logger.info("[LK_FX] %s", sig)
-                self._execute_fx_signal(now_utc, sig, match.broker_symbol, acct, df)
+                if self._execute_fx_signal(exec_now, sig, match.broker_symbol, acct, df):
+                    open_fx += 1
                 acct = self.bridge.get_account_summary()
 
         return {"dc_signals": dc_signals, "fx_signals": fx_signals}

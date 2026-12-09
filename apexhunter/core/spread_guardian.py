@@ -61,16 +61,18 @@ class DynamicSpreadGuardian:
     ) -> float:
         """Compute the broker-native adaptive spread ceiling in raw price units."""
         caps = []
+        med_cap_floor = 0.0
         key = self.canonical_symbol(symbol)
         buf = self._history.get(key)
         if buf and len(buf) >= self.min_samples:
             med = statistics.median(buf)
             # Protect zero-spread ECN feeds from a 0.0 median cap
             micro_floor = (point_size * 5.0) if (point_size and point_size > 0) else 0.0
+            med_cap_floor = max(med * 1.35, micro_floor)
             caps.append(max(med * self.median_mult, micro_floor))
 
         if atr_5m is not None and atr_5m > 0:
-            caps.append(atr_5m * self.atr_spread_mult)
+            caps.append(max(atr_5m * self.atr_spread_mult, med_cap_floor))
 
         if sl_distance is not None and sl_distance > 0:
             caps.append(sl_distance * self.max_spread_sl_ratio)
